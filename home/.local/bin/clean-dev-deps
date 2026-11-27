@@ -1,0 +1,470 @@
+#! /usr/bin/env python3
+"""Free disk space by removing regenerable dependency directories.
+
+Scans one or more root directories (default: ~/dev) for directories that a
+command can regenerate (currently only Terraform/OpenTofu's `.terraform`),
+lists them with their sizes, and deletes them after confirmation.
+
+Standard library only.  Needs Python 3.9 or newer.
+
+Safety rules (see KINDS and terraform_check):
+  * Only a directory with the exact kind name is ever removed, and only by its
+    real path.  A symlink with that name is skipped.
+  * Matches that resolve outside the scan roots are listed and skipped.
+  * A `.terraform` that sits next to local Terraform state, or that records a
+    `local` backend, is skipped.  There is no override.
+  * Deletion refuses to run while a tofu/terraform process is active.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+MIN_PYTHON = (3, 9)
+DEFAULT_ROOT = "~/dev"
+
+EXIT_OK = 0
+EXIT_DELETE_FAILED = 1
+EXIT_REFUSED = 2
+
+# A check returns None when the directory is safe to remove, or a short reason
+# why it must be kept.
+Check = Callable[[str], Optional[str]]
+
+
+# ---------------------------------------------------------------------------
+# Kinds: what can be cleaned.  Add an entry to KINDS to support a new one.
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Kind:
+    name: str
+    dirname: str
+    check: Optional[Check] = None
+    # Process names that must not be running while this kind is deleted.
+    blocking_processes: Tuple[str, ...] = ()
+
+
+def _nonempty_file(path: str) -> bool:
+    try:
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return True  # cannot tell, so assume it matters
+
+
+def terraform_check(path: str) -> Optional[str]:
+    """Keep a `.terraform` whose project may hold local state."""
+    parent = os.path.dirname(path)
+
+    try:
+        siblings = os.listdir(parent)
+    except OSError:
+        return "cannot inspect the project directory"
+    found = [name for name in sorted(siblings)
+             if name.endswith((".tfstate", ".tfstate.backup"))
+             and _nonempty_file(os.path.join(parent, name))]
+    if found:
+        return "local state next to it (%s)" % ", ".join(found)
+
+    workspaces = os.path.join(parent, "terraform.tfstate.d")
+    if os.path.isdir(workspaces):
+        try:
+            if os.listdir(workspaces):
+                return "local workspace state (terraform.tfstate.d)"
+        except OSError:
+            return "cannot inspect terraform.tfstate.d"
+
+    # `.terraform/terraform.tfstate` is cached backend config, not state.
+    backend_file = os.path.join(path, "terraform.tfstate")
+    if os.path.lexists(backend_file):
+        try:
+            with open(backend_file, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return "unreadable backend file"
+        backend = data.get("backend") if isinstance(data, dict) else None
+        if isinstance(backend, dict) and backend.get("type") == "local":
+            return "local backend"
+    return None
+
+
+KINDS: Tuple[Kind, ...] = (
+    Kind(
+        name="terraform",
+        dirname=".terraform",
+        check=terraform_check,
+        blocking_processes=("tofu", "terraform"),
+    ),
+)
+
+
+# ---------------------------------------------------------------------------
+# Progress
+# ---------------------------------------------------------------------------
+
+class StatusLine:
+    """A single self-overwriting status line, for terminals only."""
+
+    def __init__(self, stream, interval: float = 0.1) -> None:
+        self._stream = stream
+        self._interval = interval
+        self._last = 0.0
+        self._active = False
+
+    def update(self, text: str, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last < self._interval:
+            return
+        self._last = now
+        width = shutil.get_terminal_size((80, 24)).columns - 1
+        if len(text) > width:
+            text = text[:max(width - 3, 0)] + "..."
+        self._stream.write("\r\x1b[K" + text)
+        self._stream.flush()
+        self._active = True
+
+    def clear(self) -> None:
+        if self._active:
+            self._stream.write("\r\x1b[K")
+            self._stream.flush()
+            self._active = False
+
+
+# ---------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Entry:
+    kind: Kind
+    path: str            # real path
+    remove: bool
+    reason: str = ""     # why it is kept (when remove is False)
+    size: int = 0        # bytes on disk (only computed when remove is True)
+
+
+def _under(path: str, roots: Sequence[str]) -> bool:
+    for root in roots:
+        if path == root or path.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def dir_size(path: str) -> int:
+    """Bytes allocated under path.  Never follows symlinks; counts a hardlinked
+    file once."""
+    total = 0
+    seen: Set[Tuple[int, int]] = set()
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                children = list(it)
+        except OSError:
+            continue
+        for child in children:
+            try:
+                st = child.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if child.is_dir(follow_symlinks=False):
+                total += st.st_blocks * 512
+                stack.append(child.path)
+                continue
+            if st.st_nlink > 1:
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+            total += st.st_blocks * 512
+    return total
+
+
+def discover(roots: Sequence[str], kinds: Sequence[Kind] = KINDS,
+             status: Optional[StatusLine] = None) -> List[Entry]:
+    """Find directories of the given kinds under the roots (real paths).
+
+    Follows symlinks to find them, stays on each root's filesystem, prunes at
+    every match, and reports each real directory once.
+    """
+    by_name: Dict[str, Kind] = {k.dirname: k for k in kinds}
+    entries: List[Entry] = []
+    visited: Set[Tuple[int, int]] = set()
+    seen_real: Set[str] = set()
+    walked = 0
+
+    for root in roots:
+        try:
+            root_stat = os.stat(root)
+        except OSError:
+            continue
+        visited.add((root_stat.st_dev, root_stat.st_ino))
+
+        for dirpath, dirnames, _files in os.walk(root, followlinks=True):
+            walked += 1
+            if status is not None:
+                status.update("Scanning: %d directories, %d found  %s"
+                              % (walked, len(entries), dirpath))
+            keep: List[str] = []
+            for name in dirnames:
+                full = os.path.join(dirpath, name)
+                kind = by_name.get(name)
+
+                if kind is not None:
+                    # A match is never descended into.
+                    if os.path.islink(full):
+                        entries.append(Entry(
+                            kind, os.path.realpath(full), False,
+                            "is a symlink named %s" % name))
+                        continue
+                    real = os.path.realpath(full)
+                    if real in seen_real:
+                        continue
+                    seen_real.add(real)
+                    if status is not None:
+                        status.update("Sizing: %d found  %s"
+                                      % (len(entries) + 1, real), force=True)
+                    entries.append(_classify(kind, real, roots))
+                    continue
+
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if st.st_dev != root_stat.st_dev:
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in visited:
+                    continue
+                visited.add(key)
+                keep.append(name)
+            dirnames[:] = keep
+
+    return entries
+
+
+def _classify(kind: Kind, real: str, roots: Sequence[str]) -> Entry:
+    if not _under(real, roots):
+        return Entry(kind, real, False, "resolves outside the scan roots")
+    if kind.check is not None:
+        reason = kind.check(real)
+        if reason:
+            return Entry(kind, real, False, reason)
+    return Entry(kind, real, True, size=dir_size(real))
+
+
+# ---------------------------------------------------------------------------
+# Safety: running processes
+# ---------------------------------------------------------------------------
+
+def find_running(names: Sequence[str]) -> List[str]:
+    """Names from `names` that currently have a running process."""
+    found = []
+    for name in names:
+        try:
+            result = subprocess.run(
+                ["pgrep", "-x", name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=False)
+        except OSError as exc:
+            raise RuntimeError("cannot run pgrep: %s" % exc)
+        if result.returncode == 0:
+            found.append(name)
+        elif result.returncode != 1:
+            raise RuntimeError("pgrep failed with status %d" % result.returncode)
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+def human(num_bytes: int) -> str:
+    size = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return "%d B" % size if unit == "B" else "%.1f %s" % (size, unit)
+        size /= 1024
+    return "%d B" % num_bytes  # unreachable
+
+
+def print_report(entries: Sequence[Entry], roots: Sequence[str], out) -> None:
+    removable = sorted((e for e in entries if e.remove), key=lambda e: -e.size)
+    kept = sorted((e for e in entries if not e.remove), key=lambda e: e.path)
+
+    out.write("Scanned: %s\n\n" % ", ".join(roots))
+    for e in removable:
+        out.write("  REMOVE  %10s  %s\n" % (human(e.size), e.path))
+    for e in kept:
+        out.write("  KEEP    %10s  %s  (%s)\n" % ("-", e.path, e.reason))
+
+    total = sum(e.size for e in removable)
+    out.write("\n%d to remove (%s), %d kept.\n"
+              % (len(removable), human(total), len(kept)))
+
+
+# ---------------------------------------------------------------------------
+# Deleting
+# ---------------------------------------------------------------------------
+
+def delete_entry(entry: Entry) -> Optional[str]:
+    """Remove one directory.  Returns an error message, or None on success."""
+    path = entry.path
+    # Re-verify just before deleting.
+    if os.path.islink(path) or not os.path.isdir(path):
+        return "no longer a plain directory"
+    if os.path.basename(path) != entry.kind.dirname:
+        return "unexpected name"
+    if entry.kind.check is not None:
+        reason = entry.kind.check(path)
+        if reason:
+            return "now kept: %s" % reason
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="clean-dev-deps",
+        description="Remove regenerable dependency directories "
+                    "(currently .terraform) to free disk space.")
+    parser.add_argument(
+        "paths", nargs="*", metavar="DIR",
+        help="directories to scan (default: %s)" % DEFAULT_ROOT)
+    parser.add_argument(
+        "--list", "--dry-run", dest="list_only", action="store_true",
+        help="list what would be removed and exit; never deletes")
+    parser.add_argument(
+        "-y", "--yes", action="store_true",
+        help="delete without asking for confirmation")
+    return parser
+
+
+def resolve_roots(paths: Sequence[str]) -> List[str]:
+    roots: List[str] = []
+    for raw in (paths or [DEFAULT_ROOT]):
+        real = os.path.realpath(os.path.expanduser(raw))
+        if not os.path.isdir(real):
+            raise ValueError("not a directory: %s" % raw)
+        if real not in roots:
+            roots.append(real)
+    return roots
+
+
+def _blockers(kinds: Sequence[Kind], find: Callable[[Sequence[str]], List[str]]
+              ) -> List[str]:
+    names: List[str] = []
+    for kind in kinds:
+        names.extend(kind.blocking_processes)
+    return find(names) if names else []
+
+
+def main(argv: Optional[Sequence[str]] = None, *,
+         out=None, err=None,
+         is_tty: Optional[bool] = None,
+         input_fn: Callable[[str], str] = input,
+         find_running_fn: Callable[[Sequence[str]], List[str]] = find_running,
+         kinds: Sequence[Kind] = KINDS) -> int:
+    out = out if out is not None else sys.stdout
+    err = err if err is not None else sys.stderr
+    args = build_parser().parse_args(argv)
+
+    try:
+        roots = resolve_roots(args.paths)
+    except ValueError as exc:
+        err.write("clean-dev-deps: %s\n" % exc)
+        return EXIT_REFUSED
+
+    # Progress goes to stderr and only when it is a terminal.
+    status = StatusLine(err) if err.isatty() else None
+    try:
+        entries = discover(roots, kinds, status)
+    finally:
+        if status is not None:
+            status.clear()
+    print_report(entries, roots, out)
+
+    removable = [e for e in entries if e.remove]
+    if args.list_only or not removable:
+        return EXIT_OK
+
+    if is_tty is None:
+        is_tty = sys.stdin.isatty()
+    if not args.yes and not is_tty:
+        err.write("clean-dev-deps: not a terminal and --yes not given; "
+                  "nothing deleted.\n")
+        return EXIT_OK
+
+    try:
+        running = _blockers(kinds, find_running_fn)
+    except RuntimeError as exc:
+        err.write("clean-dev-deps: refusing to delete: %s\n" % exc)
+        return EXIT_REFUSED
+    if running:
+        err.write("clean-dev-deps: refusing to delete while these are "
+                  "running: %s\n" % ", ".join(running))
+        return EXIT_REFUSED
+
+    if not args.yes:
+        count = len(removable)
+        total = human(sum(e.size for e in removable))
+        answer = input_fn("\nDelete %d director%s (%s)? [y/N] "
+                          % (count, "y" if count == 1 else "ies", total))
+        if answer.strip().lower() not in ("y", "yes"):
+            out.write("Aborted; nothing deleted.\n")
+            return EXIT_OK
+
+    # Re-check right before deleting; the prompt may have taken a while.
+    try:
+        running = _blockers(kinds, find_running_fn)
+    except RuntimeError as exc:
+        err.write("clean-dev-deps: refusing to delete: %s\n" % exc)
+        return EXIT_REFUSED
+    if running:
+        err.write("clean-dev-deps: refusing to delete while these are "
+                  "running: %s\n" % ", ".join(running))
+        return EXIT_REFUSED
+
+    failures = 0
+    freed = 0
+    total = len(removable)
+    for index, entry in enumerate(removable, 1):
+        if status is not None:
+            status.update("Removing [%d/%d] %s  (freed %s so far)"
+                          % (index, total, entry.path, human(freed)),
+                          force=True)
+        problem = delete_entry(entry)
+        if status is not None:
+            status.clear()
+        if problem is None:
+            freed += entry.size
+            out.write("[%d/%d] removed  %s\n" % (index, total, entry.path))
+        else:
+            failures += 1
+            err.write("[%d/%d] FAILED   %s: %s\n"
+                      % (index, total, entry.path, problem))
+
+    out.write("\nFreed about %s.\n" % human(freed))
+    return EXIT_DELETE_FAILED if failures else EXIT_OK
+
+
+if __name__ == "__main__":
+    if sys.version_info < MIN_PYTHON:
+        sys.exit("clean-dev-deps: needs Python %d.%d or newer, found %s "
+                 "(check PATH order)"
+                 % (MIN_PYTHON + (sys.version.split()[0],)))
+    sys.exit(main())
