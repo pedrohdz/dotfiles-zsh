@@ -1,0 +1,541 @@
+#! /usr/bin/env python3
+"""Add Time Machine path exclusions listed in YAML config files.
+
+Run as `sudo tm-exclusions` from your own account.  Reads every `*.yaml` in
+~/.config/tm-exclusions/config.d/ (the home of the user who ran sudo, found
+from SUDO_UID, never from $HOME), lists every configured path with its state,
+and after confirmation runs `tmutil addexclusion -p` for the missing ones.
+Running it again changes nothing.
+
+Config file format (files are read in name order and merged):
+
+    exclude:
+      - /private/tmp
+      - /Users/someone/.cache
+
+Needs Python 3.9 or newer and PyYAML.
+
+Safety rules:
+  * Only adds exclusions; never removes one.  Exclusions found in Time
+    Machine but in no config file are listed, not touched.
+  * Paths must be absolute.  `/`, `/Users` and `/Users/<name>` are config
+    errors, so a typo can't exclude a whole home folder.
+  * A path whose real location differs (a symlink, or under one) is reported
+    and skipped: Time Machine doesn't follow symlinks.
+  * Any config error stops the run before anything is shown or changed.
+  * Writes no files; under sudo it must not create anything in the user's
+    home (hence no bytecode caches).
+"""
+
+import argparse
+import os
+import platform
+import plistlib
+import posixpath
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Mapping, Optional, Sequence
+
+# Running as root: never leave root-owned __pycache__ directories behind.
+sys.dont_write_bytecode = True
+
+try:
+    import yaml
+except ImportError:  # reported by yaml_missing_message()
+    yaml = None  # type: ignore[assignment]
+
+PROG = "tm-exclusions"
+MIN_PYTHON = (3, 9)
+PLIST_PATH = "/Library/Preferences/com.apple.TimeMachine.plist"
+CONFIG_SUBDIR = os.path.join(".config", "tm-exclusions", "config.d")
+CONFIG_KEYS = ("exclude",)
+USERS_DIR = "Users"
+
+EXIT_OK = 0
+EXIT_ADD_FAILED = 1
+EXIT_REFUSED = 2
+
+ADD = "ADD"
+PRESENT = "present"
+MISSING = "missing"
+SYMLINK = "symlink"
+
+FDA_HINT = ("hint: on recent macOS, tmutil needs Full Disk Access for your "
+            "terminal app (System Settings > Privacy & Security > "
+            "Full Disk Access).")
+
+
+class Refused(Exception):
+    """A preflight or config problem: nothing is changed."""
+
+
+# ---------------------------------------------------------------------------
+# Who is running this
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Invoker:
+    name: str
+    uid: int
+    home: str
+
+
+def find_invoker(euid: int, environ: Mapping[str, str],
+                 getpwuid: Callable = pwd.getpwuid) -> Invoker:
+    """The user who ran `sudo tm-exclusions`, from SUDO_UID."""
+    if euid != 0:
+        raise Refused("must run as root: sudo %s" % PROG)
+    raw = environ.get("SUDO_UID", "")
+    if not raw:
+        raise Refused("SUDO_UID is not set; run `sudo %s` from your own "
+                      "account, not from a root login" % PROG)
+    try:
+        uid = int(raw)
+    except ValueError:
+        raise Refused("SUDO_UID is not a number: %r" % raw) from None
+    if uid == 0:
+        raise Refused("SUDO_UID is root; run `sudo %s` from your own "
+                      "account" % PROG)
+    try:
+        entry = getpwuid(uid)
+    except KeyError:
+        raise Refused("no account with uid %d" % uid) from None
+    sudo_user = environ.get("SUDO_USER", "")
+    if sudo_user and sudo_user != entry.pw_name:
+        raise Refused("SUDO_USER (%s) does not match SUDO_UID %d (%s)"
+                      % (sudo_user, uid, entry.pw_name))
+    return Invoker(entry.pw_name, uid, entry.pw_dir)
+
+
+def check_home(invoker: Invoker, stat_fn: Callable = os.stat) -> None:
+    home = invoker.home
+    if not home or not os.path.isabs(home):
+        raise Refused("home of %s is not an absolute path: %r"
+                      % (invoker.name, home))
+    try:
+        st = stat_fn(home)
+    except OSError as exc:
+        raise Refused("cannot read home %s: %s" % (home, exc)) from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise Refused("home %s is not a directory" % home)
+    if st.st_uid != invoker.uid:
+        raise Refused("home %s is not owned by %s" % (home, invoker.name))
+
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+def normalise(path: str) -> str:
+    """Collapse `//`, `/./` and a trailing `/`.  Does not touch `..`."""
+    norm = posixpath.normpath(path)
+    if norm.startswith("//"):  # normpath keeps a leading `//` (POSIX)
+        norm = "/" + norm.lstrip("/")
+    return norm
+
+
+def is_under(path: str, parent: str) -> bool:
+    """True when `path` is strictly inside `parent`, by path components."""
+    if parent == "/":
+        return path != "/"
+    return path.startswith(parent + "/")
+
+
+def forbidden_reason(path: str) -> Optional[str]:
+    """Why a normalised absolute path may never be excluded, or None."""
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return "is the root of the disk"
+    # APFS is usually case-insensitive: /users/x is /Users/x.
+    if parts[0].lower() == USERS_DIR.lower():
+        if len(parts) == 1:
+            return "is the folder of all user homes"
+        if len(parts) == 2:
+            return "is a whole user home folder"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Config:
+    directory: str
+    files: List[str]                       # base names, in read order
+    paths: List[str]                       # normalised, de-duplicated
+    warnings: List[str] = field(default_factory=list)
+
+
+def config_files(directory: str) -> List[str]:
+    if not os.path.isdir(directory):
+        raise Refused("config directory not found: %s" % directory)
+    names = sorted(name for name in os.listdir(directory)
+                   if name.endswith(".yaml") and not name.startswith(".")
+                   and os.path.isfile(os.path.join(directory, name)))
+    if not names:
+        raise Refused("no *.yaml files in %s" % directory)
+    return names
+
+
+def _describe(value) -> str:
+    return "%s %r" % (type(value).__name__, value)
+
+
+def parse_config_file(name: str, text: str) -> List[str]:
+    """Validated, normalised `exclude` entries of one file."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise Refused("%s: invalid YAML: %s" % (name, exc)) from None
+    if data is None:
+        return []
+    if not isinstance(data, dict):
+        raise Refused("%s: top level must be a mapping with key %s"
+                      % (name, ", ".join(CONFIG_KEYS)))
+    unknown = sorted(str(key) for key in data if key not in CONFIG_KEYS)
+    if unknown:
+        raise Refused("%s: unknown key(s): %s (allowed: %s)"
+                      % (name, ", ".join(unknown), ", ".join(CONFIG_KEYS)))
+    entries = data.get("exclude")
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise Refused("%s: exclude must be a list, got %s"
+                      % (name, _describe(entries)))
+
+    paths: List[str] = []
+    for index, entry in enumerate(entries):
+        where = "%s: exclude[%d]" % (name, index)
+        if not isinstance(entry, str):
+            raise Refused("%s: not a string: %s (quote it)"
+                          % (where, _describe(entry)))
+        if not entry.startswith("/"):
+            raise Refused("%s: not an absolute path: %r" % (where, entry))
+        if ".." in entry.split("/"):
+            raise Refused("%s: must not contain '..': %r" % (where, entry))
+        path = normalise(entry)
+        reason = forbidden_reason(path)
+        if reason:
+            raise Refused("%s: refusing %s: %s" % (where, path, reason))
+        paths.append(path)
+    return paths
+
+
+def load_config(directory: str) -> Config:
+    names = config_files(directory)
+    sources: Dict[str, List[str]] = {}
+    order: List[str] = []
+    for name in names:
+        full = os.path.join(directory, name)
+        try:
+            with open(full, encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise Refused("%s: cannot read: %s" % (name, exc)) from None
+        for path in parse_config_file(name, text):
+            if path not in sources:
+                sources[path] = []
+                order.append(path)
+            sources[path].append(name)
+
+    warnings = ["%s is listed more than once: %s"
+                % (path, ", ".join(sources[path]))
+                for path in order if len(sources[path]) > 1]
+    return Config(directory, names, order, warnings)
+
+
+# ---------------------------------------------------------------------------
+# Time Machine state
+# ---------------------------------------------------------------------------
+
+def normalise_skip_path(raw: str, home: str) -> str:
+    if raw == "~" or raw.startswith("~/"):
+        raw = home + raw[1:]
+    return normalise(raw) if raw.startswith("/") else raw.rstrip("/")
+
+
+def read_skip_paths(plist_path: str, home: str) -> List[str]:
+    """Normalised SkipPaths entries, de-duplicated, in plist order."""
+    try:
+        with open(plist_path, "rb") as handle:
+            data = plistlib.load(handle)
+    except FileNotFoundError:
+        return []
+    except (OSError, plistlib.InvalidFileException, ValueError) as exc:
+        raise Refused("cannot read %s: %s" % (plist_path, exc)) from None
+    raw = data.get("SkipPaths", []) if isinstance(data, dict) else []
+    if not isinstance(raw, list):
+        raise Refused("%s: SkipPaths is not a list" % plist_path)
+    result: List[str] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            path = normalise_skip_path(entry, home)
+            if path not in result:
+                result.append(path)
+    return result
+
+
+class Tmutil:
+    """The only place that runs tmutil.  Replaced by a fake in tests."""
+
+    def __init__(self, run: Callable = subprocess.run) -> None:
+        self._run = run
+
+    def _call(self, *args: str):
+        return self._run(["tmutil", *args], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, check=False)
+
+    def is_excluded(self, path: str) -> str:
+        """'excluded', 'included' or 'unknown'."""
+        try:
+            result = self._call("isexcluded", path)
+        except OSError:
+            return "unknown"
+        if "[Excluded]" in result.stdout:
+            return "excluded"
+        if "[Included]" in result.stdout:
+            return "included"
+        return "unknown"
+
+    def add_exclusion(self, path: str) -> Optional[str]:
+        """None on success, or an error message."""
+        try:
+            result = self._call("addexclusion", "-p", path)
+        except OSError as exc:
+            return str(exc)
+        if result.returncode != 0:
+            message = (result.stderr or result.stdout).strip()
+            return message or "exit status %d" % result.returncode
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Classification
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Target:
+    path: str
+    status: str
+    resolved: str = ""       # real location, for SYMLINK
+    covered_by: str = ""     # nearest excluded parent in SkipPaths
+    excluded: str = "-"      # tmutil isexcluded result
+
+
+def classify(paths: Sequence[str], skip_paths: Sequence[str],
+             lexists: Callable[[str], bool] = os.path.lexists,
+             realpath: Callable[[str], str] = os.path.realpath
+             ) -> List[Target]:
+    """Side-effect free: one Target per configured path."""
+    skip = set(skip_paths)
+    targets: List[Target] = []
+    for path in paths:
+        parents = [s for s in skip_paths if is_under(path, s)]
+        covered_by = max(parents, key=len) if parents else ""
+        if not lexists(path):
+            targets.append(Target(path, MISSING, covered_by=covered_by))
+            continue
+        real = realpath(path)
+        if real != path:
+            targets.append(Target(path, SYMLINK, resolved=real,
+                                  covered_by=covered_by))
+        elif path in skip:
+            targets.append(Target(path, PRESENT, covered_by=covered_by))
+        else:
+            targets.append(Target(path, ADD, covered_by=covered_by))
+    return targets
+
+
+def unmanaged(skip_paths: Sequence[str], paths: Sequence[str]) -> List[str]:
+    """SkipPaths entries that no config file lists."""
+    configured = set(paths)
+    return [s for s in skip_paths if s not in configured]
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+def print_report(config: Config, targets: Sequence[Target],
+                 extra: Sequence[str], out) -> None:
+    out.write("Config: %s (%s)\n\n"
+              % (config.directory, ", ".join(config.files)))
+
+    out.write("Configured paths (%d):\n" % len(targets))
+    for t in targets:
+        line = "  %-8s %-9s %s" % (t.status, t.excluded, t.path)
+        if t.status == SYMLINK:
+            line += " -> %s  (not excluded: Time Machine doesn't follow " \
+                    "symlinks; list the real path instead)" % t.resolved
+        out.write(line + "\n")
+
+    warnings = list(config.warnings)
+    warnings.extend("%s is already covered by excluded parent %s"
+                    % (t.path, t.covered_by)
+                    for t in targets if t.covered_by)
+    if warnings:
+        out.write("\nWarnings (%d):\n" % len(warnings))
+        for warning in warnings:
+            out.write("  %s\n" % warning)
+
+    if extra:
+        out.write("\nIn Time Machine but not in any config (%d):\n"
+                  % len(extra))
+        for path in extra:
+            out.write("  %s\n" % path)
+    else:
+        out.write("\nIn Time Machine but not in any config: none\n")
+
+    counts = [(ADD, "to add"), (PRESENT, "present"), (MISSING, "missing"),
+              (SYMLINK, "symlink")]
+    summary = ", ".join("%d %s" % (sum(1 for t in targets if t.status == s),
+                                   label) for s, label in counts)
+    out.write("\nSummary: %s.\n" % summary)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="Add the Time Machine path exclusions listed in "
+                    "~/.config/tm-exclusions/config.d/*.yaml.  "
+                    "Run with sudo from your own account.",
+        epilog="Config format: a YAML mapping with one optional key, "
+               "`exclude`, a list of absolute paths.  Files are read in "
+               "name order and merged.")
+    parser.add_argument(
+        "-y", "--yes", action="store_true",
+        help="add without asking for confirmation")
+    parser.add_argument(
+        "--config-dir", metavar="DIR",
+        help="read *.yaml from DIR instead of ~/%s" % CONFIG_SUBDIR)
+    return parser
+
+
+def preflight(euid: int, environ: Mapping[str, str], system: str,
+              which: Callable[[str], Optional[str]],
+              getpwuid: Callable, stat_fn: Callable) -> Invoker:
+    if system != "Darwin":
+        raise Refused("only runs on macOS (this is %s)" % system)
+    if which("tmutil") is None:
+        raise Refused("tmutil not found")
+    invoker = find_invoker(euid, environ, getpwuid)
+    check_home(invoker, stat_fn)
+    return invoker
+
+
+def main(argv: Optional[Sequence[str]] = None, *,
+         out=None, err=None,
+         is_tty: Optional[bool] = None,
+         input_fn: Callable[[str], str] = input,
+         euid: Optional[int] = None,
+         environ: Optional[Mapping[str, str]] = None,
+         system: Optional[str] = None,
+         which: Callable[[str], Optional[str]] = shutil.which,
+         getpwuid: Callable = pwd.getpwuid,
+         stat_fn: Callable = os.stat,
+         tmutil: Optional[Tmutil] = None,
+         plist_path: str = PLIST_PATH) -> int:
+    out = out if out is not None else sys.stdout
+    err = err if err is not None else sys.stderr
+    args = build_parser().parse_args(argv)
+    euid = os.geteuid() if euid is None else euid
+    environ = os.environ if environ is None else environ
+    system = platform.system() if system is None else system
+    tmutil = Tmutil() if tmutil is None else tmutil
+
+    try:
+        invoker = preflight(euid, environ, system, which, getpwuid, stat_fn)
+        directory = (os.path.abspath(args.config_dir) if args.config_dir
+                     else os.path.join(invoker.home, CONFIG_SUBDIR))
+        config = load_config(directory)
+        skip_paths = read_skip_paths(plist_path, invoker.home)
+    except Refused as exc:
+        err.write("%s: %s\n" % (PROG, exc))
+        return EXIT_REFUSED
+
+    targets = classify(config.paths, skip_paths)
+    for t in targets:
+        if t.status in (ADD, PRESENT):
+            t.excluded = tmutil.is_excluded(t.path)
+    print_report(config, targets, unmanaged(skip_paths, config.paths), out)
+
+    to_add = [t for t in targets if t.status == ADD]
+    if not to_add:
+        out.write("Nothing to add.\n")
+        return EXIT_OK
+
+    if is_tty is None:
+        is_tty = sys.stdin.isatty()
+    if not args.yes and not is_tty:
+        err.write("%s: not a terminal and --yes not given; nothing added.\n"
+                  % PROG)
+        return EXIT_OK
+
+    if not args.yes:
+        count = len(to_add)
+        answer = input_fn("\nAdd %d exclusion%s? [y/N] "
+                          % (count, "" if count == 1 else "s"))
+        if answer.strip().lower() not in ("y", "yes"):
+            out.write("Aborted; nothing added.\n")
+            return EXIT_OK
+
+    return add_all(to_add, tmutil, out, err)
+
+
+def add_all(to_add: Sequence[Target], tmutil: Tmutil, out, err) -> int:
+    """Add every target, carrying on after failures."""
+    out.write("\n")
+    total = len(to_add)
+    failures = 0
+    added: List[str] = []
+    for index, target in enumerate(to_add, 1):
+        problem = tmutil.add_exclusion(target.path)
+        if problem is None:
+            added.append(target.path)
+            out.write("[%d/%d] added   %s\n" % (index, total, target.path))
+        else:
+            failures += 1
+            err.write("[%d/%d] FAILED  %s: %s\n"
+                      % (index, total, target.path, problem))
+
+    if added:
+        out.write("\nNow:\n")
+        for path in added:
+            out.write("  %-9s %s\n" % (tmutil.is_excluded(path), path))
+    if failures:
+        err.write("\n%d of %d failed.\n%s\n" % (failures, total, FDA_HINT))
+        return EXIT_ADD_FAILED
+    return EXIT_OK
+
+
+def yaml_missing_message(environ: Mapping[str, str], executable: str) -> str:
+    message = ("%s: PyYAML not found for %s; install it via home-manager"
+               % (PROG, executable))
+    return message + _sudo_path_hint(environ)
+
+
+def _sudo_path_hint(environ: Mapping[str, str]) -> str:
+    if not environ.get("SUDO_UID"):
+        return ""
+    return ("\n%s: running under sudo, whose PATH may differ from yours; "
+            "try: sudo env \"PATH=$PATH\" %s" % (PROG, PROG))
+
+
+if __name__ == "__main__":
+    if sys.version_info < MIN_PYTHON:
+        sys.exit("%s: needs Python %d.%d or newer, found %s at %s%s"
+                 % (PROG, MIN_PYTHON[0], MIN_PYTHON[1],
+                    sys.version.split()[0], sys.executable,
+                    _sudo_path_hint(os.environ)))
+    if yaml is None:
+        sys.exit(yaml_missing_message(os.environ, sys.executable))
+    sys.exit(main())

@@ -1,0 +1,9 @@
+# Baseline Time Machine path exclusions shared by every Mac using these
+# dotfiles. Machine-wide paths only: nothing tied to a particular user.
+# Per-user entries belong in other config.d/*.yaml files (for example from
+# dotfiles-private). Paths that don't exist on a machine are reported as
+# missing and skipped.
+exclude:
+  - /private/tmp     # temporary files, cleared on reboot
+  - /opt/homebrew    # Homebrew (Apple Silicon); reinstallable
+  - /nix             # Nix store; rebuildable from home-manager config

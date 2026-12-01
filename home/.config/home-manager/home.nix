@@ -161,14 +161,19 @@ in {
     proxychains-ng
     pv
     pwgen
-    python314
+    # Libraries are only importable by `python3` when they are in the same
+    # withPackages env; separate python314Packages.* entries are not.
+    (python314.withPackages (ps: with ps; [
+      netaddr
+      pipdeptree
+      pygments
+      pyyaml        # tm-exclusions
+      sqlparse
+      tabulate
+    ]))
+    # CLI tools: kept separate, they carry their own interpreter env.
     python314Packages.flake8
-    python314Packages.netaddr
-    python314Packages.pipdeptree
-    python314Packages.pygments
     python314Packages.pylint
-    python314Packages.sqlparse
-    python314Packages.tabulate
     python314Packages.tox
     qrencode
     ripgrep
