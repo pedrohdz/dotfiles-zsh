@@ -7,5 +7,11 @@
 # Not /nix: it is a separate volume (path exclusions fail on it), and the Nix
 # installer already excludes that volume from Time Machine.
 exclude:
-  - /private/tmp     # temporary files, cleared on reboot
-  - /opt/homebrew    # Homebrew (Apple Silicon); reinstallable
+  - /Applications/Xcode.app                # reinstallable from the App Store
+  - /Library/Developer/CommandLineTools    # xcode-select --install
+  - /Library/Developer/CoreSimulator       # simulator runtimes; re-downloadable
+  - /opt/homebrew                          # Homebrew (Apple Silicon)
+  - /opt/local                             # MacPorts
+  - /private/tmp                           # temporary files, cleared on reboot
+  - /usr/local/Cellar                      # Homebrew packages (Intel)
+  - /usr/local/Homebrew                    # Homebrew itself (Intel)
