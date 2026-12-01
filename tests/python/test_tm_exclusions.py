@@ -180,7 +180,7 @@ class PathTests(unittest.TestCase):
 
 class ParseConfigFileTests(unittest.TestCase):
     def parse(self, text):
-        return tme.parse_config_file("00-test.yaml", text)
+        return tme.parse_config_file("00-test.yaml", text).exclude
 
     def refused(self, text):
         with self.assertRaises(tme.Refused) as ctx:
@@ -246,6 +246,29 @@ class ParseConfigFileTests(unittest.TestCase):
     def test_invalid_yaml(self):
         self.assertIn("invalid YAML", self.refused("exclude: [\n"))
 
+    def test_users_and_common(self):
+        parsed = tme.parse_config_file(
+            "f.yaml", "users: [alice, ' bob ']\n"
+            "user_common_exclude: [.cache/, 'Library//Caches', ./dev]\n")
+        self.assertEqual(parsed.users, ["alice", "bob"])
+        self.assertEqual(parsed.user_common,
+                         [".cache", "Library/Caches", "dev"])
+        self.assertEqual(parsed.exclude, [])
+
+    def test_users_must_be_names(self):
+        for value in ("''", "a/b", "2024", "yes"):
+            message = self.refused("users:\n  - %s\n" % value)
+            self.assertIn("users[0]", message, value)
+
+    def test_common_must_be_relative(self):
+        for value in ("/abs", "~/x", "'~'", "a/../..", "'.'", "./", "''"):
+            message = self.refused("user_common_exclude:\n  - %s\n" % value)
+            self.assertIn("user_common_exclude[0]", message, value)
+
+    def test_common_not_list(self):
+        self.assertIn("user_common_exclude must be a list",
+                      self.refused("user_common_exclude: .cache\n"))
+
 
 class LoadConfigTests(TempCase):
     def setUp(self):
@@ -305,6 +328,77 @@ class LoadConfigTests(TempCase):
         self.conf("10-b.yaml", "exclude: [rel]\n")
         with self.assertRaisesRegex(tme.Refused, "10-b.yaml"):
             tme.load_config(self.dir)
+
+    def test_user_common_expanded_per_user(self):
+        homes = {"alice": "/Users/alice", "bob": "/home/bob"}
+
+        def getpwnam(name):
+            if name not in homes:
+                raise KeyError(name)
+            return SimpleNamespace(pw_dir=homes[name])
+
+        self.conf("00-users.yaml", "users: [bob, alice, ghost]\n")
+        self.conf("10-common.yaml",
+                  "user_common_exclude: [.cache, Downloads]\n"
+                  "exclude: [/Users/alice/.cache, /opt/x]\n")
+        config = tme.load_config(self.dir, getpwnam)
+        self.assertEqual(config.paths, [
+            "/Users/alice/.cache", "/Users/alice/Downloads",
+            "/home/bob/.cache", "/home/bob/Downloads", "/opt/x"])
+        self.assertIn("user ghost (00-users.yaml) has no account on this "
+                      "Mac; skipped", config.warnings)
+        self.assertIn("/Users/alice/.cache is listed more than once: "
+                      "10-common.yaml, 10-common.yaml (user_common_exclude)",
+                      config.warnings)
+
+    def test_repeated_users_and_common_warn(self):
+        def getpwnam(_name):
+            return SimpleNamespace(pw_dir="/Users/alice")
+
+        self.conf("00-a.yaml", "users: [alice]\n"
+                               "user_common_exclude: [.cache]\n")
+        self.conf("10-b.yaml", "users: [alice]\n"
+                               "user_common_exclude: [.cache]\n")
+        config = tme.load_config(self.dir, getpwnam)
+        self.assertEqual(config.paths, ["/Users/alice/.cache"])
+        self.assertIn("user alice is listed more than once: "
+                      "00-a.yaml, 10-b.yaml", config.warnings)
+        self.assertIn("user_common_exclude entry .cache is listed more than "
+                      "once: 00-a.yaml, 10-b.yaml", config.warnings)
+
+    def test_common_without_users_is_error(self):
+        self.conf("00-a.yaml", "user_common_exclude: [.cache]\n")
+        with self.assertRaisesRegex(tme.Refused, "no file lists users"):
+            tme.load_config(self.dir)
+
+    def test_only_unknown_users_is_warning(self):
+        def getpwnam(name):
+            raise KeyError(name)
+
+        self.conf("00-a.yaml", "users: [ghost]\n"
+                               "user_common_exclude: [.cache]\n")
+        config = tme.load_config(self.dir, getpwnam)
+        self.assertEqual(config.paths, [])
+        self.assertEqual(len(config.warnings), 1)
+
+    def test_users_without_common(self):
+        self.conf("00-a.yaml", "users: [alice]\nexclude: [/a]\n")
+        config = tme.load_config(
+            self.dir, lambda _n: SimpleNamespace(pw_dir="/Users/alice"))
+        self.assertEqual(config.paths, ["/a"])
+
+    def test_forbidden_after_expansion(self):
+        # A home outside /Users that is itself forbidden, e.g. /Users.
+        self.conf("00-a.yaml", "users: [odd]\n"
+                               "user_common_exclude: [x]\n")
+        config = tme.load_config(
+            self.dir, lambda _n: SimpleNamespace(pw_dir="/"))
+        self.assertEqual(config.paths, ["/x"])
+        self.conf("00-a.yaml", "users: [odd]\n"
+                               "user_common_exclude: [alice]\n")
+        with self.assertRaisesRegex(tme.Refused, "refusing /Users/alice"):
+            tme.load_config(
+                self.dir, lambda _n: SimpleNamespace(pw_dir="/Users"))
 
     def test_repo_baseline_is_valid(self):
         base = os.path.join(os.path.dirname(SCRIPT), "..", "..", ".config",
@@ -489,12 +583,17 @@ class MainTests(TempCase):
             raise KeyError(uid)
         return SimpleNamespace(pw_name="alice", pw_dir=self.home)
 
+    @staticmethod
+    def no_users(name):
+        raise KeyError(name)
+
     def stat_fn(self, path):
         st = os.stat(path)
         return SimpleNamespace(st_mode=st.st_mode, st_uid=self.uid)
 
     def run_main(self, *argv, tty=True, answer="", tmutil=None, euid=0,
-                 environ=None, system="Darwin", which=lambda _n: "/x"):
+                 environ=None, system="Darwin", which=lambda _n: "/x",
+                 getpwnam=None):
         out, err = io.StringIO(), io.StringIO()
         prompts = []
         tmutil = tmutil if tmutil is not None else FakeTmutil()
@@ -508,6 +607,7 @@ class MainTests(TempCase):
         code = tme.main(list(argv), out=out, err=err, is_tty=tty,
                         input_fn=fake_input, euid=euid, environ=environ,
                         system=system, which=which, getpwuid=self.getpwuid,
+                        getpwnam=getpwnam or self.no_users,
                         stat_fn=self.stat_fn, tmutil=tmutil,
                         plist_path=self.plist)
         return SimpleNamespace(code=code, out=out.getvalue(),
@@ -660,6 +760,16 @@ class MainTests(TempCase):
         second = self.run_main("--yes")
         self.assertEqual(second.tmutil.added, [])
         self.assertIn("Nothing to add.", second.out)
+
+    def test_user_common_in_report(self):
+        self.mkdir("home", ".cache")
+        self.write("home", ".config", "tm-exclusions", "config.d",
+                   "10-users.yaml",
+                   content="users: [alice]\nuser_common_exclude: [.cache]\n")
+        result = self.run_main(
+            answer="n", getpwnam=lambda _n: SimpleNamespace(pw_dir=self.home))
+        self.assertRegex(result.out,
+                         r"ADD\s+included\s+%s/\.cache" % self.home)
 
     def test_config_dir_override(self):
         other = self.mkdir("other")

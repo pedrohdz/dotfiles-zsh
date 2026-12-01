@@ -7,19 +7,28 @@ from SUDO_UID, never from $HOME), lists every configured path with its state,
 and after confirmation runs `tmutil addexclusion -p` for the missing ones.
 Running it again changes nothing.
 
-Config file format (files are read in name order and merged):
+Config file format (every key optional; files are read in name order and
+their lists merged):
 
-    exclude:
+    exclude:                 # absolute paths
       - /private/tmp
-      - /Users/someone/.cache
+      - /Users/someone/dev/scratch
+    users:                   # accounts that user_common_exclude applies to
+      - someone
+    user_common_exclude:     # relative to each listed user's home
+      - .cache
+      - Downloads
+
+A user without an account on this Mac is reported and skipped.
 
 Needs Python 3.9 or newer and PyYAML.
 
 Safety rules:
   * Only adds exclusions; never removes one.  Exclusions found in Time
     Machine but in no config file are listed, not touched.
-  * Paths must be absolute.  `/`, `/Users` and `/Users/<name>` are config
-    errors, so a typo can't exclude a whole home folder.
+  * `exclude` paths must be absolute; `user_common_exclude` paths must be
+    relative, without `..`.  `/`, `/Users`, `/Users/<name>` and a whole
+    home folder are config errors, so a typo can't exclude one.
   * A path whose real location differs (a symlink, or under one) is reported
     and skipped: Time Machine doesn't follow symlinks.
   * A volume mount point (such as /nix) is reported and skipped: a path
@@ -54,7 +63,7 @@ PROG = "tm-exclusions"
 MIN_PYTHON = (3, 9)
 PLIST_PATH = "/Library/Preferences/com.apple.TimeMachine.plist"
 CONFIG_SUBDIR = os.path.join(".config", "tm-exclusions", "config.d")
-CONFIG_KEYS = ("exclude",)
+CONFIG_KEYS = ("exclude", "users", "user_common_exclude")
 USERS_DIR = "Users"
 
 EXIT_OK = 0
@@ -174,6 +183,14 @@ class Config:
     warnings: List[str] = field(default_factory=list)
 
 
+@dataclass
+class FileConfig:
+    """One file's validated entries."""
+    exclude: List[str] = field(default_factory=list)       # absolute
+    users: List[str] = field(default_factory=list)
+    user_common: List[str] = field(default_factory=list)   # home-relative
+
+
 def config_files(directory: str) -> List[str]:
     if not os.path.isdir(directory):
         raise Refused("config directory not found: %s" % directory)
@@ -189,50 +206,95 @@ def _describe(value) -> str:
     return "%s %r" % (type(value).__name__, value)
 
 
-def parse_config_file(name: str, text: str) -> List[str]:
-    """Validated, normalised `exclude` entries of one file."""
+def _strings(name: str, data: dict, key: str) -> List[str]:
+    """The list under `key` (missing or empty -> []), all strings."""
+    entries = data.get(key)
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise Refused("%s: %s must be a list, got %s"
+                      % (name, key, _describe(entries)))
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, str):
+            raise Refused("%s: %s[%d]: not a string: %s (quote it)"
+                          % (name, key, index, _describe(entry)))
+    return entries
+
+
+def _absolute_path(where: str, entry: str) -> str:
+    if not entry.startswith("/"):
+        raise Refused("%s: not an absolute path: %r" % (where, entry))
+    if ".." in entry.split("/"):
+        raise Refused("%s: must not contain '..': %r" % (where, entry))
+    path = normalise(entry)
+    reason = forbidden_reason(path)
+    if reason:
+        raise Refused("%s: refusing %s: %s" % (where, path, reason))
+    return path
+
+
+def _relative_path(where: str, entry: str) -> str:
+    if entry.startswith(("/", "~")):
+        raise Refused("%s: must be relative to the home folder (no leading "
+                      "/ or ~): %r" % (where, entry))
+    if ".." in entry.split("/"):
+        raise Refused("%s: must not contain '..': %r" % (where, entry))
+    path = posixpath.normpath(entry) if entry else "."
+    if path == ".":
+        raise Refused("%s: is the whole home folder: %r" % (where, entry))
+    return path
+
+
+def parse_config_file(name: str, text: str) -> FileConfig:
+    """Validated, normalised entries of one file."""
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         raise Refused("%s: invalid YAML: %s" % (name, exc)) from None
     if data is None:
-        return []
+        return FileConfig()
     if not isinstance(data, dict):
-        raise Refused("%s: top level must be a mapping with key %s"
+        raise Refused("%s: top level must be a mapping with keys %s"
                       % (name, ", ".join(CONFIG_KEYS)))
     unknown = sorted(str(key) for key in data if key not in CONFIG_KEYS)
     if unknown:
         raise Refused("%s: unknown key(s): %s (allowed: %s)"
                       % (name, ", ".join(unknown), ", ".join(CONFIG_KEYS)))
-    entries = data.get("exclude")
-    if entries is None:
-        return []
-    if not isinstance(entries, list):
-        raise Refused("%s: exclude must be a list, got %s"
-                      % (name, _describe(entries)))
 
-    paths: List[str] = []
-    for index, entry in enumerate(entries):
-        where = "%s: exclude[%d]" % (name, index)
-        if not isinstance(entry, str):
-            raise Refused("%s: not a string: %s (quote it)"
-                          % (where, _describe(entry)))
-        if not entry.startswith("/"):
-            raise Refused("%s: not an absolute path: %r" % (where, entry))
-        if ".." in entry.split("/"):
-            raise Refused("%s: must not contain '..': %r" % (where, entry))
-        path = normalise(entry)
-        reason = forbidden_reason(path)
-        if reason:
-            raise Refused("%s: refusing %s: %s" % (where, path, reason))
-        paths.append(path)
-    return paths
+    result = FileConfig()
+    for index, entry in enumerate(_strings(name, data, "exclude")):
+        result.exclude.append(
+            _absolute_path("%s: exclude[%d]" % (name, index), entry))
+    for index, entry in enumerate(_strings(name, data, "users")):
+        if not entry.strip() or "/" in entry:
+            raise Refused("%s: users[%d]: not a user name: %r"
+                          % (name, index, entry))
+        result.users.append(entry.strip())
+    for index, entry in enumerate(_strings(name, data,
+                                           "user_common_exclude")):
+        result.user_common.append(_relative_path(
+            "%s: user_common_exclude[%d]" % (name, index), entry))
+    return result
 
 
-def load_config(directory: str) -> Config:
+def _add_source(sources: Dict[str, List[str]], key: str, source: str) -> None:
+    sources.setdefault(key, []).append(source)
+
+
+def _repeated(label: str, sources: Dict[str, List[str]]) -> List[str]:
+    return ["%s%s is listed more than once: %s"
+            % (label, key, ", ".join(files))
+            for key, files in sorted(sources.items()) if len(files) > 1]
+
+
+def load_config(directory: str,
+                getpwnam: Callable = pwd.getpwnam) -> Config:
+    """Read, validate and merge every file, then expand
+    user_common_exclude for each listed user that exists here."""
     names = config_files(directory)
-    sources: Dict[str, List[str]] = {}
-    order: List[str] = []
+    paths: Dict[str, List[str]] = {}
+    users: Dict[str, List[str]] = {}
+    common: Dict[str, List[str]] = {}
     for name in names:
         full = os.path.join(directory, name)
         try:
@@ -240,16 +302,45 @@ def load_config(directory: str) -> Config:
                 text = handle.read()
         except (OSError, UnicodeDecodeError) as exc:
             raise Refused("%s: cannot read: %s" % (name, exc)) from None
-        for path in parse_config_file(name, text):
-            if path not in sources:
-                sources[path] = []
-                order.append(path)
-            sources[path].append(name)
+        parsed = parse_config_file(name, text)
+        for path in parsed.exclude:
+            _add_source(paths, path, name)
+        for user in parsed.users:
+            _add_source(users, user, name)
+        for rel in parsed.user_common:
+            _add_source(common, rel, name)
 
-    warnings = ["%s is listed more than once: %s"
-                % (path, ", ".join(sources[path]))
-                for path in sorted(order) if len(sources[path]) > 1]
-    return Config(directory, names, sorted(order), warnings)
+    if common and not users:
+        raise Refused("user_common_exclude is set (in %s) but no file "
+                      "lists users"
+                      % ", ".join(sorted({f for fs in common.values()
+                                          for f in fs})))
+
+    warnings = _repeated("user ", users)
+    warnings.extend(_repeated("user_common_exclude entry ", common))
+    for user in sorted(users):
+        try:
+            home = getpwnam(user).pw_dir
+        except KeyError:
+            warnings.append("user %s (%s) has no account on this Mac; "
+                            "skipped" % (user, ", ".join(users[user])))
+            continue
+        if not home or not home.startswith("/"):
+            warnings.append("user %s has no usable home folder (%r); "
+                            "skipped" % (user, home))
+            continue
+        for rel in sorted(common):
+            path = normalise(home + "/" + rel)
+            reason = forbidden_reason(path)
+            if reason:
+                raise Refused("%s: user_common_exclude %r for user %s: "
+                              "refusing %s: %s"
+                              % (common[rel][0], rel, user, path, reason))
+            _add_source(paths, path,
+                        "%s (user_common_exclude)" % common[rel][0])
+
+    warnings.extend(_repeated("", paths))
+    return Config(directory, names, sorted(paths), warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -422,9 +513,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Add the Time Machine path exclusions listed in "
                     "~/.config/tm-exclusions/config.d/*.yaml.  "
                     "Run with sudo from your own account.",
-        epilog="Config format: a YAML mapping with one optional key, "
-               "`exclude`, a list of absolute paths.  Files are read in "
-               "name order and merged.")
+        epilog="Config format: a YAML mapping with optional keys "
+               "`exclude` (absolute paths), `users` (account names) and "
+               "`user_common_exclude` (paths relative to each user's home). "
+               "Files are read in name order and merged.")
     parser.add_argument(
         "-y", "--yes", action="store_true",
         help="add without asking for confirmation")
@@ -455,6 +547,7 @@ def main(argv: Optional[Sequence[str]] = None, *,
          system: Optional[str] = None,
          which: Callable[[str], Optional[str]] = shutil.which,
          getpwuid: Callable = pwd.getpwuid,
+         getpwnam: Callable = pwd.getpwnam,
          stat_fn: Callable = os.stat,
          tmutil: Optional[Tmutil] = None,
          plist_path: str = PLIST_PATH) -> int:
@@ -470,7 +563,7 @@ def main(argv: Optional[Sequence[str]] = None, *,
         invoker = preflight(euid, environ, system, which, getpwuid, stat_fn)
         directory = (os.path.abspath(args.config_dir) if args.config_dir
                      else os.path.join(invoker.home, CONFIG_SUBDIR))
-        config = load_config(directory)
+        config = load_config(directory, getpwnam)
         skip_paths = read_skip_paths(plist_path, invoker.home)
     except Refused as exc:
         err.write("%s: %s\n" % (PROG, exc))
