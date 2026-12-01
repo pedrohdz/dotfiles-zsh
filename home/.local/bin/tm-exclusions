@@ -22,6 +22,8 @@ Safety rules:
     errors, so a typo can't exclude a whole home folder.
   * A path whose real location differs (a symlink, or under one) is reported
     and skipped: Time Machine doesn't follow symlinks.
+  * A volume mount point (such as /nix) is reported and skipped: a path
+    exclusion can't be added to one; use `tmutil addexclusion -v` instead.
   * Any config error stops the run before anything is shown or changed.
   * Writes no files; under sudo it must not create anything in the user's
     home (hence no bytecode caches).
@@ -63,8 +65,9 @@ ADD = "ADD"
 PRESENT = "present"
 MISSING = "missing"
 SYMLINK = "symlink"
+VOLUME = "volume"
 
-FDA_HINT = ("hint: on recent macOS, tmutil needs Full Disk Access for your "
+FDA_HINT = ("hint: on recent macOS, this needs Full Disk Access for your "
             "terminal app (System Settings > Privacy & Security > "
             "Full Disk Access).")
 
@@ -266,6 +269,9 @@ def read_skip_paths(plist_path: str, home: str) -> List[str]:
             data = plistlib.load(handle)
     except FileNotFoundError:
         return []
+    except PermissionError as exc:
+        raise Refused("cannot read %s: %s\n%s"
+                      % (plist_path, exc, FDA_HINT)) from None
     except (OSError, plistlib.InvalidFileException, ValueError) as exc:
         raise Refused("cannot read %s: %s" % (plist_path, exc)) from None
     raw = data.get("SkipPaths", []) if isinstance(data, dict) else []
@@ -329,9 +335,11 @@ class Target:
 
 def classify(paths: Sequence[str], skip_paths: Sequence[str],
              lexists: Callable[[str], bool] = os.path.lexists,
-             realpath: Callable[[str], str] = os.path.realpath
+             realpath: Callable[[str], str] = os.path.realpath,
+             ismount: Optional[Callable[[str], bool]] = None
              ) -> List[Target]:
     """Side-effect free: one Target per configured path."""
+    ismount = os.path.ismount if ismount is None else ismount
     skip = set(skip_paths)
     targets: List[Target] = []
     for path in paths:
@@ -344,6 +352,8 @@ def classify(paths: Sequence[str], skip_paths: Sequence[str],
         if real != path:
             targets.append(Target(path, SYMLINK, resolved=real,
                                   covered_by=covered_by))
+        elif ismount(path):
+            targets.append(Target(path, VOLUME, covered_by=covered_by))
         elif path in skip:
             targets.append(Target(path, PRESENT, covered_by=covered_by))
         else:
@@ -372,6 +382,9 @@ def print_report(config: Config, targets: Sequence[Target],
         if t.status == SYMLINK:
             line += " -> %s  (not excluded: Time Machine doesn't follow " \
                     "symlinks; list the real path instead)" % t.resolved
+        elif t.status == VOLUME:
+            line += "  (a volume: path exclusions don't apply; use " \
+                    "`tmutil addexclusion -v` if needed)"
         out.write(line + "\n")
 
     warnings = list(config.warnings)
@@ -392,7 +405,7 @@ def print_report(config: Config, targets: Sequence[Target],
         out.write("\nIn Time Machine but not in any config: none\n")
 
     counts = [(ADD, "to add"), (PRESENT, "present"), (MISSING, "missing"),
-              (SYMLINK, "symlink")]
+              (SYMLINK, "symlink"), (VOLUME, "volume")]
     summary = ", ".join("%d %s" % (sum(1 for t in targets if t.status == s),
                                    label) for s, label in counts)
     out.write("\nSummary: %s.\n" % summary)
@@ -464,7 +477,7 @@ def main(argv: Optional[Sequence[str]] = None, *,
 
     targets = classify(config.paths, skip_paths)
     for t in targets:
-        if t.status in (ADD, PRESENT):
+        if t.status in (ADD, PRESENT, VOLUME):
             t.excluded = tmutil.is_excluded(t.path)
     print_report(config, targets, unmanaged(skip_paths, config.paths), out)
 
@@ -496,6 +509,7 @@ def add_all(to_add: Sequence[Target], tmutil: Tmutil, out, err) -> int:
     out.write("\n")
     total = len(to_add)
     failures = 0
+    permission_problem = False
     added: List[str] = []
     for index, target in enumerate(to_add, 1):
         problem = tmutil.add_exclusion(target.path)
@@ -504,6 +518,7 @@ def add_all(to_add: Sequence[Target], tmutil: Tmutil, out, err) -> int:
             out.write("[%d/%d] added   %s\n" % (index, total, target.path))
         else:
             failures += 1
+            permission_problem |= looks_like_permission_error(problem)
             err.write("[%d/%d] FAILED  %s: %s\n"
                       % (index, total, target.path, problem))
 
@@ -512,9 +527,16 @@ def add_all(to_add: Sequence[Target], tmutil: Tmutil, out, err) -> int:
         for path in added:
             out.write("  %-9s %s\n" % (tmutil.is_excluded(path), path))
     if failures:
-        err.write("\n%d of %d failed.\n%s\n" % (failures, total, FDA_HINT))
+        err.write("\n%d of %d failed.\n" % (failures, total))
+        if permission_problem:
+            err.write(FDA_HINT + "\n")
         return EXIT_ADD_FAILED
     return EXIT_OK
+
+
+def looks_like_permission_error(message: str) -> bool:
+    lowered = message.lower()
+    return "not permitted" in lowered or "permission" in lowered
 
 
 def yaml_missing_message(environ: Mapping[str, str], executable: str) -> str:

@@ -37,9 +37,11 @@ tme = load_script()
 
 
 class FakeTmutil:
-    def __init__(self, excluded=(), fail=()):
+    def __init__(self, excluded=(), fail=(),
+                 fail_message="Error (100002): permission denied"):
         self.excluded = set(excluded)
         self.fail = set(fail)
+        self.fail_message = fail_message
         self.added = []
 
     def is_excluded(self, path):
@@ -47,7 +49,7 @@ class FakeTmutil:
 
     def add_exclusion(self, path):
         if path in self.fail:
-            return "Error (100002): permission denied"
+            return self.fail_message
         self.added.append(path)
         self.excluded.add(path)
         return None
@@ -333,6 +335,13 @@ class ReadSkipPathsTests(TempCase):
                           fmt=plistlib.FMT_BINARY)
         self.assertEqual(tme.read_skip_paths(target, "/h"), ["/x"])
 
+    @unittest.skipIf(os.geteuid() == 0, "root can read anything")
+    def test_permission_denied_mentions_full_disk_access(self):
+        target = self.plist({})
+        os.chmod(target, 0)
+        with self.assertRaisesRegex(tme.Refused, "Full Disk Access"):
+            tme.read_skip_paths(target, "/h")
+
     def test_corrupt(self):
         target = self.write("tm.plist", content="not a plist")
         with self.assertRaisesRegex(tme.Refused, "cannot read"):
@@ -405,6 +414,18 @@ class ClassifyTests(TempCase):
         result = self.statuses([child], [])
         self.assertEqual(result[child].status, tme.SYMLINK)
         self.assertEqual(result[child].resolved, self.path("real", "child"))
+
+    def test_mount_point_is_volume(self):
+        vol = self.mkdir("vol")
+        result = tme.classify([vol], [vol],
+                              ismount=lambda p: p == vol)
+        self.assertEqual(result[0].status, tme.VOLUME)
+
+    def test_symlink_wins_over_volume(self):
+        os.symlink(self.mkdir("real"), self.path("link"))
+        link = self.path("link")
+        result = tme.classify([link], [], ismount=lambda _p: True)
+        self.assertEqual(result[0].status, tme.SYMLINK)
 
     def test_dangling_symlink(self):
         link = self.path("dangling")
@@ -578,6 +599,28 @@ class MainTests(TempCase):
         self.assertIn("[2/3] FAILED  %s" % b, result.err)
         self.assertEqual(result.err.count("hint: "), 1)
 
+    def test_non_permission_failure_has_no_hint(self):
+        a = self.mkdir("a")
+        self.conf(a)
+        tmutil = FakeTmutil(fail=[a], fail_message="Invalid argument")
+        result = self.run_main("--yes", tmutil=tmutil)
+        self.assertEqual(result.code, tme.EXIT_ADD_FAILED)
+        self.assertNotIn("hint: ", result.err)
+
+    def test_volume_reported_not_added(self):
+        vol = self.mkdir("vol")
+        self.conf(vol)
+        real_ismount = os.path.ismount
+        os.path.ismount = lambda p: p == vol or real_ismount(p)
+        self.addCleanup(setattr, os.path, "ismount", real_ismount)
+        result = self.run_main("--yes",
+                               tmutil=FakeTmutil(excluded=[vol]))
+        self.assertEqual(result.tmutil.added, [])
+        self.assertRegex(result.out, r"volume\s+excluded\s+%s" % vol)
+        self.assertIn("addexclusion -v", result.out)
+        self.assertIn("1 volume", result.out)
+        self.assertIn("Nothing to add.", result.out)
+
     def test_symlink_reported_not_added(self):
         real = self.mkdir("real")
         link = self.path("link")
@@ -615,6 +658,17 @@ class MainTests(TempCase):
         self.write("other", "x.yaml", content="exclude: [%s]\n" % other)
         result = self.run_main("--config-dir", other, answer="n")
         self.assertIn("Config: %s (x.yaml)" % other, result.out)
+
+
+class PermissionErrorTests(unittest.TestCase):
+    def test_detects(self):
+        for message in ("Operation not permitted", "Permission denied",
+                        "Error (100002): permission denied"):
+            self.assertTrue(tme.looks_like_permission_error(message))
+
+    def test_other(self):
+        self.assertFalse(tme.looks_like_permission_error(
+            "/nix: The operation couldn't be completed. Invalid argument"))
 
 
 class YamlMissingMessageTests(unittest.TestCase):
