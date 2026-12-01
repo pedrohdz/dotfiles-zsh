@@ -277,6 +277,14 @@ class LoadConfigTests(TempCase):
         self.assertEqual(config.paths, ["/a", "/b"])
         self.assertEqual(config.warnings, [])
 
+    def test_paths_and_warnings_sorted(self):
+        self.conf("00-a.yaml", "exclude: [/z, /y, /m, /z]\n")
+        self.conf("10-b.yaml", "exclude: [/b, /m]\n")
+        config = tme.load_config(self.dir)
+        self.assertEqual(config.paths, ["/b", "/m", "/y", "/z"])
+        self.assertEqual([w.split()[0] for w in config.warnings],
+                         ["/m", "/z"])
+
     def test_symlinked_file_is_read(self):
         target = self.write("elsewhere", "base.yaml",
                             content="exclude: [/s]\n")
@@ -449,8 +457,8 @@ class ClassifyTests(TempCase):
         result = self.statuses([target], [self.path("x")])
         self.assertEqual(result[target].covered_by, "")
 
-    def test_unmanaged(self):
-        self.assertEqual(tme.unmanaged(["/a", "/b", "/c"], ["/b"]),
+    def test_unmanaged_sorted(self):
+        self.assertEqual(tme.unmanaged(["/c", "/b", "/a"], ["/b"]),
                          ["/a", "/c"])
 
 

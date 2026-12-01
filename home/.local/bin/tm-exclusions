@@ -170,7 +170,7 @@ def forbidden_reason(path: str) -> Optional[str]:
 class Config:
     directory: str
     files: List[str]                       # base names, in read order
-    paths: List[str]                       # normalised, de-duplicated
+    paths: List[str]                       # normalised, unique, sorted
     warnings: List[str] = field(default_factory=list)
 
 
@@ -248,8 +248,8 @@ def load_config(directory: str) -> Config:
 
     warnings = ["%s is listed more than once: %s"
                 % (path, ", ".join(sources[path]))
-                for path in order if len(sources[path]) > 1]
-    return Config(directory, names, order, warnings)
+                for path in sorted(order) if len(sources[path]) > 1]
+    return Config(directory, names, sorted(order), warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -364,7 +364,7 @@ def classify(paths: Sequence[str], skip_paths: Sequence[str],
 def unmanaged(skip_paths: Sequence[str], paths: Sequence[str]) -> List[str]:
     """SkipPaths entries that no config file lists."""
     configured = set(paths)
-    return [s for s in skip_paths if s not in configured]
+    return sorted(s for s in skip_paths if s not in configured)
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +391,7 @@ def print_report(config: Config, targets: Sequence[Target],
     warnings.extend("%s is already covered by excluded parent %s"
                     % (t.path, t.covered_by)
                     for t in targets if t.covered_by)
+    warnings.sort()
     if warnings:
         out.write("\nWarnings (%d):\n" % len(warnings))
         for warning in warnings:
