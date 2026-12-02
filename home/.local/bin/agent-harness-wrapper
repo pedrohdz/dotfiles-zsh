@@ -36,9 +36,16 @@ _HARNESS_BIN=""
 _HARNESS_ENV=()
 _HARNESS_DEFAULTS=""
 _HARNESS_SETTINGS=""
+_HARNESS_SKILLS=""
+_HARNESS_SKILLS_DIR=""
+_HARNESS_AGENTS=""
+_HARNESS_AGENTS_DIR=""
 
 # Printed by fatal after its message, for steps that leave a partial result.
 _FATAL_NOTE=""
+
+# Counted by warn. Any warning makes the script exit 2 once it finishes.
+_WARNINGS=0
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +55,12 @@ fatal() {
   echo "FATAL - $*" >&2
   [[ -z "$_FATAL_NOTE" ]] || echo "$_FATAL_NOTE" >&2
   exit 1
+}
+
+# A state the user has to resolve; processing continues.
+warn() {
+  echo "WARN - $*" >&2
+  _WARNINGS=$((_WARNINGS + 1))
 }
 
 print_status() {
@@ -102,12 +115,38 @@ atomically. --dry-run prints the changes and writes nothing. Do not apply
 while a session is open: the harness rewrites its own settings too.
 --init applies the defaults to the account it creates.
 
+--apply-defaults and --init also link the harness's skills and agents into the
+account (claude: <account dir>/skills/ and <account dir>/agents/). Sources, in
+the config directory:
+  defaults/<harness>/skills/<name>/            shared by all accounts
+  accounts/<account>/<harness>/skills/<name>/  this account only
+and the same with agents/ for agents. Only folders are linked, one symlink per
+folder (absolute, into the config directory). A skill folder counts if its
+SKILL.md is readable; an agent folder counts if it holds a readable *.md file
+at any depth. Other folders (such as ones homeshick emptied) are ignored, and
+a loose *.md file at the top of an agents source is warned about and not
+linked. Changes inside a linked folder are live; adding or removing a folder
+needs --apply-defaults again.
+
+The script only changes its own links: entries that are missing, or symlinks
+pointing at <source>/<name> for one of the two sources above. A name in both
+sources, a real file or directory, and a symlink pointing anywhere else are
+warned about and left alone (after moving the config directory, its old links
+show up this way: remove them and rerun). Its own links whose folder is no
+longer a skill or agent are removed. --dry-run prints all of this and changes
+nothing.
+
+Exit status: 0 on success; 1 on an error (steps before it may already have
+made their changes: fix it and rerun); 2 if everything was applied except
+what the WARN lines list. --dry-run exits the same way.
+
 Options:
   --run <harness> <account> [ARGS...]   Launch the harness
   --init <harness> <account>            Create the account's state directory
   --apply-defaults [--dry-run] <harness> <account>
                                         Merge the harness defaults into the
-                                        account's settings
+                                        account's settings and link its skills
+                                        and agents
   --help, -h                            Show this help and exit
 
 Environment:
@@ -142,11 +181,20 @@ EOF
 #   _HARNESS_SETTINGS  full path of the settings file --apply-defaults merges
 #                 into. Compute it with _HARNESS_ENV from one variable so the
 #                 two cannot disagree.
+#   _HARNESS_SKILLS  path of its skills folders, relative to both defaults/
+#                 and accounts/<account>/ in the config directory; empty if
+#                 it has no skills
+#   _HARNESS_SKILLS_DIR  full path of the directory the skills are linked into
+#   _HARNESS_AGENTS, _HARNESS_AGENTS_DIR  the same for agents
 harness_def_claude() {
   _HARNESS_BIN="${AGENT_HARNESS_BIN:-${HOME}/.local/bin/claude}"
   _HARNESS_ENV=("CLAUDE_CONFIG_DIR=$1")
   _HARNESS_DEFAULTS=claude/settings.json
   _HARNESS_SETTINGS="$1/settings.json"
+  _HARNESS_SKILLS=claude/skills
+  _HARNESS_SKILLS_DIR="$1/skills"
+  _HARNESS_AGENTS=claude/agents
+  _HARNESS_AGENTS_DIR="$1/agents"
 }
 
 # Call the harness's definition. The name is checked against a plain-word
@@ -337,11 +385,196 @@ apply_defaults() {
   [[ -z "$_backup" ]] || echo "Backup: $_backup" >&2
 }
 
+# True if the folder is a skill: its SKILL.md is readable (through links).
+is_skill_folder() {
+  [[ -r "$1/SKILL.md" ]]
+}
+
+# True if the folder holds a readable *.md file at any depth. find -L follows
+# links, so a dangling one is type l and does not count.
+is_agent_folder() {
+  [[ -n "$(find -L "$1" -type f -name '*.md' -readable -print -quit 2>/dev/null)" ]]
+}
+
+# apply_links <kind> <subpath> <target dir> <folder test> <warn loose *.md>
+#
+# Link every folder from the kind's two sources (defaults/<subpath> and
+# accounts/<account>/<subpath> in the config directory) that passes the
+# folder test into <target dir>, one absolute symlink per folder. Only
+# entries the script owns are changed: missing ones, and symlinks whose text
+# is exactly <source>/<name>. Owned links whose name is no longer a folder in
+# either source are removed. Anything else is warned about and left alone.
+apply_links() {
+  local _kind="$1"
+  local _subpath="$2"
+  local _target="$3"
+  local _is_folder="$4"
+  local _warn_loose="$5"
+  local _root
+  local _shared
+  local _acct
+  local _src
+  local _entry
+  local _name
+  local _path
+  local _want
+  local _text
+  local _tmp
+  local _saved_note="$_FATAL_NOTE"
+  local -A _from=()
+  local -A _both=()
+  local _names=()
+  local _changes=()
+  local _warnings=()
+  local _actions=()
+  local _action
+
+  [[ -n "$_subpath" ]] || return 0
+
+  # One spelling of the config directory, so link text read back compares
+  # equal to what was written: absolute, no trailing slash, symlinks kept.
+  _root="$(realpath -ms -- "$_HARNESS_DIR")" \
+    || fatal "Cannot normalize the config directory: $_HARNESS_DIR"
+  _shared="$_root/defaults/$_subpath"
+  _acct="$_root/accounts/$_ACCOUNT/$_subpath"
+
+  # Collect the folders. Hidden entries are skipped (no dotglob).
+  shopt -s nullglob
+  for _src in "$_shared" "$_acct"; do
+    [[ -d "$_src" ]] || continue
+    for _entry in "$_src"/*; do
+      _name="${_entry##*/}"
+      if [[ -d "$_entry" ]]; then
+        "$_is_folder" "$_entry" || continue
+        if [[ -n "${_from[$_name]:-}" ]]; then
+          _both[$_name]=1
+        else
+          _from[$_name]="$_src"
+        fi
+      elif (( _warn_loose )) && [[ "$_name" == *.md ]]; then
+        _warnings+=("$_kind file outside a folder, not linked: $_entry")
+      fi
+    done
+  done
+  shopt -u nullglob
+  if (( ${#_both[@]} > 0 )); then
+    mapfile -d '' -t _names < <(printf '%s\0' "${!_both[@]}" | LC_ALL=C sort -z)
+    for _name in "${_names[@]}"; do
+      unset '_from[$_name]'
+      _warnings+=("$_kind conflict: $_name is in both $_shared and $_acct (neither linked)")
+    done
+    _names=()
+  fi
+
+  if [[ -L "$_target" || ( -e "$_target" && ! -d "$_target" ) ]]; then
+    warn "$_kind conflict: $_target is not a real directory (no ${_kind}s linked)"
+    return 0
+  fi
+
+  # Decide the action for each name, in a stable order.
+  if (( ${#_from[@]} > 0 )); then
+    mapfile -d '' -t _names < <(printf '%s\0' "${!_from[@]}" | LC_ALL=C sort -z)
+  fi
+  for _name in ${_names[@]+"${_names[@]}"}; do
+    _path="$_target/$_name"
+    _want="${_from[$_name]}/$_name"
+    if [[ -L "$_path" ]]; then
+      _text="$(readlink -- "$_path")" || fatal "Cannot read link: $_path"
+      if [[ "$_text" == "$_want" ]]; then
+        continue
+      elif [[ "$_text" == "$_shared/$_name" || "$_text" == "$_acct/$_name" ]]; then
+        _changes+=("relinked $_name → $_want")
+        _actions+=("relink $_name")
+      else
+        _warnings+=("$_kind conflict: $_name → $_text (not linked from this config directory; remove it to relink)")
+      fi
+    elif [[ -e "$_path" ]]; then
+      _warnings+=("$_kind conflict: $_name is a real file or directory (left untouched)")
+    else
+      _changes+=("linked   $_name → $_want")
+      _actions+=("link $_name")
+    fi
+  done
+
+  # Prune owned links whose folder is gone. A name in both sources is left
+  # alone like any other conflict.
+  if [[ -d "$_target" ]]; then
+    shopt -s nullglob
+    for _path in "$_target"/*; do
+      [[ -L "$_path" ]] || continue
+      _name="${_path##*/}"
+      [[ -z "${_from[$_name]:-}" && -z "${_both[$_name]:-}" ]] || continue
+      _text="$(readlink -- "$_path")" || fatal "Cannot read link: $_path"
+      if [[ "$_text" == "$_shared/$_name" || "$_text" == "$_acct/$_name" ]]; then
+        _changes+=("removed  $_name")
+        _actions+=("remove $_name")
+      fi
+    done
+    shopt -u nullglob
+  fi
+
+  if (( ${#_changes[@]} == 0 )); then
+    echo "No changes: $_target" >&2
+  else
+    echo "Changes to $_target:" >&2
+    printf '  %s\n' "${_changes[@]}" >&2
+  fi
+  for _text in ${_warnings[@]+"${_warnings[@]}"}; do
+    warn "$_text"
+  done
+  (( ${#_actions[@]} > 0 )) || return 0
+  if (( _DRY_RUN )); then
+    echo "Dry run: nothing written." >&2
+    return 0
+  fi
+
+  [[ -n "$_FATAL_NOTE" ]] \
+    || _FATAL_NOTE="Fix the problem above, then rerun: ${0##*/} --apply-defaults $_HARNESS $_ACCOUNT"
+  if [[ ! -d "$_target" ]]; then
+    install -d -m 700 -- "$_target" || fatal "Cannot create $_target"
+  fi
+  for _action in "${_actions[@]}"; do
+    _name="${_action#* }"
+    _path="$_target/$_name"
+    case "$_action" in
+      link\ *)
+        ln -sT -- "${_from[$_name]}/$_name" "$_path" \
+          || fatal "Cannot link $_path" ;;
+      relink\ *)
+        # A new link under a temporary name, renamed over the old one, so the
+        # entry never disappears.
+        _tmp="$_target/.$_name.tmp.$$"
+        if ! ln -sT -- "${_from[$_name]}/$_name" "$_tmp" \
+            || ! mv -T -- "$_tmp" "$_path"; then
+          rm -f -- "$_tmp"
+          fatal "Cannot relink $_path"
+        fi ;;
+      remove\ *)
+        rm -- "$_path" || fatal "Cannot remove $_path" ;;
+    esac
+  done
+  _FATAL_NOTE="$_saved_note"
+
+  echo "Updated: $_target" >&2
+}
+
+apply_skills() {
+  apply_links skill "$_HARNESS_SKILLS" "$_HARNESS_SKILLS_DIR" is_skill_folder 0
+}
+
+apply_agents() {
+  apply_links agent "$_HARNESS_AGENTS" "$_HARNESS_AGENTS_DIR" is_agent_folder 1
+}
+
 cmd_apply_defaults() {
   resolve_account
   [[ -d "$_ACCOUNT_DIR" ]] \
     || fatal "No $_HARNESS state for account '$_ACCOUNT' at $_ACCOUNT_DIR (create it with: ${0##*/} --init $_HARNESS $_ACCOUNT)"
-  apply_defaults
+  [[ -n "$_HARNESS_DEFAULTS" || -n "$_HARNESS_SKILLS" || -n "$_HARNESS_AGENTS" ]] \
+    || fatal "Nothing to apply for harness '$_HARNESS'"
+  [[ -z "$_HARNESS_DEFAULTS" ]] || apply_defaults
+  apply_skills
+  apply_agents
 }
 
 cmd_init() {
@@ -365,11 +598,11 @@ cmd_init() {
   done
 
   echo "Created: $_ACCOUNT_DIR" >&2
-  if [[ -n "$_HARNESS_DEFAULTS" ]]; then
-    _FATAL_NOTE="The directory was created. Fix the problem above, then run: ${0##*/} --apply-defaults $_HARNESS $_ACCOUNT"
-    apply_defaults
-    _FATAL_NOTE=""
-  fi
+  _FATAL_NOTE="The directory was created. Fix the problem above, then run: ${0##*/} --apply-defaults $_HARNESS $_ACCOUNT"
+  [[ -z "$_HARNESS_DEFAULTS" ]] || apply_defaults
+  apply_skills
+  apply_agents
+  _FATAL_NOTE=""
   echo "Next: run ${_HARNESS}-${_ACCOUNT} (or ${0##*/} --run ${_HARNESS} ${_ACCOUNT}) and log in." >&2
   echo "It launches under vault '$_vault'." >&2
 }
@@ -438,3 +671,8 @@ case "$_COMMAND" in
   apply) cmd_apply_defaults ;;
   run)   cmd_run ;;
 esac
+
+if (( _WARNINGS > 0 )); then
+  echo "$_WARNINGS warning(s); see WARN lines above" >&2
+  exit 2
+fi
