@@ -8,7 +8,19 @@ set -o nounset
 # Claude Code status line script.
 # Reads the JSON context object from stdin; prints two status lines:
 #   Line 1: [account] • model • effort • ~/cwd (branch)
-#   Line 2: ctx ▬▬▬─ 38% • 5h ▬▬▬▬ 73% ↺2h15m • 7d ▬─── 23%
+#   Line 2: ctx ━━╾───── 38% • 5h ━━━━┻━── 73% ↺2h15m • 7d ━━┻╾──── 23% ↺4d02h
+#
+# Bars are 10 cells wide with half-cell resolution (20 steps):
+#   ━ full cell   ╾ half cell   ─ empty cell
+# Rate-limit bars also carry a time marker showing how far through the window
+# we are, drawn as an inverted T in the bar's own colour:
+#   ┻ over a full cell   ┹ over a half cell   ┸ over an empty cell
+# Fill ahead of the marker means usage is running ahead of the clock.
+#
+# Rate-limit bar colour is by pace (usage vs. time elapsed):
+#   green: usage <= elapsed;  yellow: <= 1.3x elapsed;  red: above that.
+# Before 5% of the window has elapsed, pace is meaningless, so it (and the
+# ctx bar, which has no time axis) uses fixed thresholds: 50% / 80%.
 # ---------------------------------------------------------------------------
 
 _input=$(cat)
@@ -23,6 +35,9 @@ _red=$'\033[31m'
 _magenta=$'\033[35m'
 _blue=$'\033[34m'
 _sep=" ${_blue}⏺${_reset} "
+
+_window_5h=18000     # 5 hours, in seconds
+_window_7d=604800    # 7 days, in seconds
 
 
 # ---------------------------------------------------------------------------
@@ -39,45 +54,109 @@ effort_colored() {
   esac
 }
 
-usage_bar() {
-  local _pct="${1:-0}" _width=8
-  _pct="${_pct%.*}"
-  local _filled=$(( (_pct * _width + 50) / 100 ))
-  local _bar="" _i
+# Print a percentage as an integer clamped to 0-100; print nothing if the
+# input is empty or not a non-negative number.
+norm_pct() {
+  local _v="${1:-}"
+  [[ "$_v" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+  _v="${_v%.*}"
+  _v=$(( 10#$_v ))
+  if (( _v > 100 )); then _v=100; fi
+  printf '%d' "$_v"
+}
 
-  for (( _i = 0; _i < _width; _i++ )); do
-    if (( _i < _filled )); then _bar+="▬"; else _bar+="─"; fi
-  done
+# Seconds remaining until a reset time given as epoch seconds or milliseconds.
+# Prints nothing if the value is missing or not numeric.
+secs_until() {
+  local _at="${1:-}" _now
+  [[ "$_at" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+  _at="${_at%.*}"
+  # auto-detect: values > 1e12 are milliseconds, otherwise seconds
+  if (( _at > 1000000000000 )); then _at=$(( _at / 1000 )); fi
+  printf -v _now '%(%s)T' -1
+  printf '%d' $(( _at - _now ))
+}
+
+# Percent (0-100) of a window already elapsed, from the seconds remaining.
+# Prints nothing if the remaining time is unknown.
+elapsed_pct() {
+  local _left="${1:-}" _window="$2" _pct
+  [[ "$_left" =~ ^-?[0-9]+$ ]] || return 0
+  _pct=$(( (_window - _left) * 100 / _window ))
+  if (( _pct < 0 ));   then _pct=0;   fi
+  if (( _pct > 100 )); then _pct=100; fi
+  printf '%d' "$_pct"
+}
+
+# 2d04h / 2h15m / 12m / now
+format_left() {
+  local _s="$1" _d _h _m
+  if (( _s <= 0 )); then printf 'now'; return 0; fi
+  _d=$(( _s / 86400 ))
+  _h=$(( (_s % 86400) / 3600 ))
+  _m=$(( (_s % 3600) / 60 ))
+  if   (( _d > 0 )); then printf '%dd%02dh' "$_d" "$_h"
+  elif (( _h > 0 )); then printf '%dh%02dm' "$_h" "$_m"
+  else                    printf '%dm' "$_m"
+  fi
+}
+
+# usage_bar PCT [ELAPSED_PCT]
+# PCT is an integer 0-100.  With ELAPSED_PCT a time marker is drawn and the
+# colour is by pace; without it, the colour is by fixed thresholds.
+usage_bar() {
+  local _pct="$1" _el="${2:-}" _width=10
+  local _halves=$(( (_pct * _width * 2 + 50) / 100 ))
+  local _full=$(( _halves / 2 )) _half=$(( _halves % 2 ))
+
+  local _mark=-1
+  if [[ -n "$_el" ]]; then
+    _mark=$(( _el * _width / 100 ))
+    if (( _mark > _width - 1 )); then _mark=$(( _width - 1 )); fi
+  fi
 
   local _color="$_green"
-  (( _pct >= 50 )) && _color="$_yellow"
-  (( _pct >= 80 )) && _color="$_red"
+  if [[ -n "$_el" ]] && (( _el >= 5 )); then
+    if   (( _pct * 100 > _el * 130 )); then _color="$_red"
+    elif (( _pct       > _el       )); then _color="$_yellow"
+    fi
+  else
+    if   (( _pct >= 80 )); then _color="$_red"
+    elif (( _pct >= 50 )); then _color="$_yellow"
+    fi
+  fi
+
+  local _bar="" _i _g _m
+  for (( _i = 0; _i < _width; _i++ )); do
+    if   (( _i < _full ));                then _g="━"; _m="┻"
+    elif (( _i == _full && _half == 1 )); then _g="╾"; _m="┹"
+    else                                       _g="─"; _m="┸"
+    fi
+    if (( _i == _mark )); then _bar+="$_m"; else _bar+="$_g"; fi
+  done
 
   printf '%s%s%s %d%%' "$_color" "$_bar" "$_reset" "$_pct"
 }
 
-resets_in() {
-  local _ms="${1:-}"
-  [[ -z "$_ms" || "$_ms" == "null" ]] && return
-  local _now _secs _remaining _h _m
-  _now=$(date +%s)
-  # auto-detect: values > 1e12 are milliseconds, otherwise seconds
-  if (( _ms > 1000000000000 )); then
-    _secs=$(( _ms / 1000 ))
-  else
-    _secs=$_ms
+# rate_entry LABEL PCT RESETS_AT WINDOW_SECS
+# One rate-limit entry: label, bar with time marker, percent, time to reset.
+rate_entry() {
+  local _label="$1" _pct _left _el _out
+  _pct=$(norm_pct "$2")
+  if [[ -z "$_pct" ]]; then return 0; fi
+  _left=$(secs_until "$3")
+  _el=$(elapsed_pct "$_left" "$4")
+  _out="${_dim}${_label}${_reset} $(usage_bar "$_pct" "$_el")"
+  if [[ -n "$_left" ]]; then
+    _out+=" ${_dim}↺$(format_left "$_left")${_reset}"
   fi
-  _remaining=$(( _secs - _now ))
-  (( _remaining <= 0 )) && printf 'now' && return
-  _h=$(( _remaining / 3600 ))
-  _m=$(( (_remaining % 3600) / 60 ))
-  (( _h > 0 )) && printf '%dh%02dm' "$_h" "$_m" || printf '%dm' "$_m"
+  printf '%s' "$_out"
 }
 
 join_parts() {
   local _out="" _part
   for _part in "$@"; do
-    [[ -n "$_out" ]] && _out+="$_sep"
+    if [[ -n "$_out" ]]; then _out+="$_sep"; fi
     _out+="$_part"
   done
   printf '%s' "$_out"
@@ -85,24 +164,38 @@ join_parts() {
 
 
 # ---------------------------------------------------------------------------
-# Extract data from JSON
+# Extract data from JSON (one jq call; fields split on the ASCII unit
+# separator so empty fields survive and values may contain spaces)
 # ---------------------------------------------------------------------------
-_model=$(      jq -r '.model.display_name                    // ""' <<< "$_input")
-_cwd=$(        jq -r '.workspace.current_dir                 // ""' <<< "$_input")
-_effort=$(     jq -r '.effort.level                          // ""' <<< "$_input")
-_ctx_pct=$(    jq -r '.context_window.used_percentage        // ""' <<< "$_input")
-_rate_5h_pct=$(jq -r '.rate_limits.five_hour.used_percentage // ""' <<< "$_input")
-_rate_5h_at=$( jq -r '.rate_limits.five_hour.resets_at      // ""' <<< "$_input")
-_rate_7d_pct=$(jq -r '.rate_limits.seven_day.used_percentage // ""' <<< "$_input")
+_model="" _cwd="" _effort="" _ctx_pct=""
+_rate_5h_pct="" _rate_5h_at="" _rate_7d_pct="" _rate_7d_at=""
+
+IFS=$'\x1f' read -r _model _cwd _effort _ctx_pct \
+    _rate_5h_pct _rate_5h_at _rate_7d_pct _rate_7d_at \
+  < <(jq -r '[
+        .model.display_name,
+        .workspace.current_dir,
+        .effort.level,
+        .context_window.used_percentage,
+        .rate_limits.five_hour.used_percentage,
+        .rate_limits.five_hour.resets_at,
+        .rate_limits.seven_day.used_percentage,
+        .rate_limits.seven_day.resets_at
+      ] | map(. // "" | tostring) | join("\u001f")' <<< "$_input" 2>/dev/null) \
+  || true
 
 # Account name: AGENT_HARNESS_ACCOUNT (set by agent-harness-wrapper) if present,
 # else the last component of CLAUDE_CONFIG_DIR (the claude-account layout).
 _account="${AGENT_HARNESS_ACCOUNT:-}"
-[[ -z "$_account" && -n "${CLAUDE_CONFIG_DIR:-}" ]] && _account="${CLAUDE_CONFIG_DIR##*/}"
+if [[ -z "$_account" && -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
+  _account="${CLAUDE_CONFIG_DIR##*/}"
+fi
 
 # Git branch
 _branch=""
-[[ -n "$_cwd" ]] && _branch=$(git -C "$_cwd" branch --show-current 2>/dev/null || true)
+if [[ -n "$_cwd" ]]; then
+  _branch=$(git -C "$_cwd" branch --show-current 2>/dev/null || true)
+fi
 
 # Collapse $HOME to ~
 _display_cwd="${_cwd/#$HOME/\~}"
@@ -113,32 +206,34 @@ _display_cwd="${_cwd/#$HOME/\~}"
 # ---------------------------------------------------------------------------
 _line1_parts=()
 
-[[ -n "$_account" ]] && _line1_parts+=("${_bold}${_cyan}[${_account}]${_reset}")
-[[ -n "$_model"   ]] && _line1_parts+=("${_dim}${_model}${_reset}")
-[[ -n "$_effort"  ]] && _line1_parts+=("$(effort_colored "$_effort")")
+if [[ -n "$_account" ]]; then _line1_parts+=("${_bold}${_cyan}[${_account}]${_reset}"); fi
+if [[ -n "$_model"   ]]; then _line1_parts+=("${_dim}${_model}${_reset}"); fi
+if [[ -n "$_effort"  ]]; then _line1_parts+=("$(effort_colored "$_effort")"); fi
 
 _loc="$_display_cwd"
-[[ -n "$_branch"  ]] && _loc+=" ${_yellow}(${_branch})${_reset}"
-[[ -n "$_loc"     ]] && _line1_parts+=("$_loc")
+if [[ -n "$_branch" ]]; then _loc+=" ${_yellow}(${_branch})${_reset}"; fi
+if [[ -n "$_loc"    ]]; then _line1_parts+=("$_loc"); fi
 
-printf '%s' "$(join_parts "${_line1_parts[@]}")"
+if (( ${#_line1_parts[@]} > 0 )); then
+  printf '%s' "$(join_parts "${_line1_parts[@]}")"
+fi
 
 
 # ---------------------------------------------------------------------------
-# Line 2: ctx ▬▬▬─ 38% • 5h ▬▬▬▬ 73% ↺2h15m • 7d ▬─── 23%
+# Line 2: ctx ━━╾───── 38% • 5h ━━━━┻━── 73% ↺2h15m • 7d ━━┻╾──── 23% ↺4d02h
 # ---------------------------------------------------------------------------
 _line2_parts=()
 
-[[ -n "$_ctx_pct" ]] && _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_pct")")
-
-if [[ -n "$_rate_5h_pct" ]]; then
-  _reset_str=$(resets_in "$_rate_5h_at")
-  _entry="${_dim}5h${_reset} $(usage_bar "$_rate_5h_pct")"
-  [[ -n "$_reset_str" ]] && _entry+=" ${_dim}↺${_reset_str}${_reset}"
-  _line2_parts+=("$_entry")
+_ctx_norm=$(norm_pct "$_ctx_pct")
+if [[ -n "$_ctx_norm" ]]; then
+  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")")
 fi
 
-[[ -n "$_rate_7d_pct" ]] && _line2_parts+=("${_dim}7d${_reset} $(usage_bar "$_rate_7d_pct")")
+_entry=$(rate_entry "5h" "$_rate_5h_pct" "$_rate_5h_at" "$_window_5h")
+if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
+
+_entry=$(rate_entry "7d" "$_rate_7d_pct" "$_rate_7d_at" "$_window_7d")
+if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
 
 if (( ${#_line2_parts[@]} > 0 )); then
   printf '\n%s' "$(join_parts "${_line2_parts[@]}")"
