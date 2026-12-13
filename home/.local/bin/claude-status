@@ -9,6 +9,7 @@ set -o nounset
 # Reads the JSON context object from stdin; prints two status lines:
 #   Line 1: [account] • model • effort • ~/cwd (branch)
 #   Line 2: ctx ━━╾───── 38% • 5h ━━━━┻━── 73% ↺2h15m • 7d ━━┻╾──── 23% ↺4d02h
+#   Line 3: cp ━━──┸───── 21% ↺18d00h • gha ╾───┸───── 3% ↺18d00h
 #
 # Bars are 10 cells wide with half-cell resolution (20 steps):
 #   ━ full cell   ╾ half cell   ─ empty cell
@@ -21,6 +22,12 @@ set -o nounset
 #   green: usage <= elapsed;  yellow: <= 1.3x elapsed;  red: above that.
 # Before 5% of the window has elapsed, pace is meaningless, so it (and the
 # ctx bar, which has no time axis) uses fixed thresholds: 50% / 80%.
+#
+# The cp (GitHub Copilot premium requests) and gha (GitHub Actions minutes)
+# bars come from a cache written by claude-status-refresh.  This script never
+# touches the network: it reads two tiny files, and when one is stale it starts
+# the refresher in the background and carries on.  A bar is hidden until its
+# first refresh succeeds, and gets a trailing "?" when its data is old.
 # ---------------------------------------------------------------------------
 
 _input=$(cat)
@@ -38,6 +45,11 @@ _sep=" ${_blue}⏺${_reset} "
 
 _window_5h=18000     # 5 hours, in seconds
 _window_7d=604800    # 7 days, in seconds
+
+# Refresher cache (see claude-status-refresh; keep the intervals in sync).
+_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-status"
+_ttl_copilot=300     # seconds
+_ttl_actions=900
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +165,60 @@ rate_entry() {
   printf '%s' "$_out"
 }
 
+# gh_cache_entry LABEL NAME TTL
+# Draw a bar from the refresher's cache into _gh_entry (empty if there is
+# nothing to show), and set _need_refresh=1 if the data is stale and no
+# backoff is in force.  Uses builtins only, so it adds no processes.
+_need_refresh=0
+_gh_entry=""
+gh_cache_entry() {
+  local _label="$1" _name="$2" _ttl="$3"
+  # Beware: bash locals are dynamically scoped, so none of these may reuse a
+  # global name (e.g. _reset, the colour code) that rate_entry also reads.
+  local _file="$_cache_dir/$2" _now _fetched="" _pct="" _reset_at="" _window="" _next=0
+  _gh_entry=""
+  printf -v _now '%(%s)T' -1
+
+  if [[ -r "$_file" ]]; then
+    IFS=$'\t' read -r _fetched _pct _reset_at _window < "$_file" || true
+  fi
+  if [[ -r "$_file.next" ]]; then read -r _next < "$_file.next" || true; fi
+  [[ "$_next" =~ ^[0-9]+$ ]] || _next=0
+
+  if [[ ! "$_fetched" =~ ^[0-9]+$ ]] || (( _now - _fetched >= _ttl )); then
+    if (( _now >= _next )); then _need_refresh=1; fi
+  fi
+
+  [[ "$_fetched" =~ ^[0-9]+$ && "$_window" =~ ^[0-9]+$ ]] || return 0
+  if (( _window == 0 )); then return 0; fi
+  _gh_entry=$(rate_entry "$_label" "$_pct" "$_reset_at" "$_window")
+  if [[ -n "$_gh_entry" ]] && (( _now - _fetched > _ttl * 3 )); then
+    _gh_entry+="${_dim}?${_reset}"
+  fi
+}
+
+# Start claude-status-refresh fully detached: no inherited stdin/stdout/stderr
+# (Claude Code waits for the output pipe to close) and, where setsid exists,
+# its own session so a cancelled status line run can't take it down.
+# Looks next to this script first, then follows this script's own symlink.
+start_refresh() {
+  local _src="${BASH_SOURCE[0]}" _bin _t
+  _bin="${_src%/*}/claude-status-refresh"
+  if [[ ! -x "$_bin" && -L "$_src" ]]; then
+    _t=$(readlink "$_src") || return 0
+    case "$_t" in /*) ;; *) _t="${_src%/*}/$_t" ;; esac
+    _bin="${_t%/*}/claude-status-refresh"
+  fi
+  [[ -x "$_bin" ]] || return 0
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$_bin" </dev/null >/dev/null 2>&1 &
+  else
+    ( "$_bin" </dev/null >/dev/null 2>&1 & )
+  fi
+  disown 2>/dev/null || true
+  return 0
+}
+
 join_parts() {
   local _out="" _part
   for _part in "$@"; do
@@ -237,4 +303,22 @@ if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
 
 if (( ${#_line2_parts[@]} > 0 )); then
   printf '\n%s' "$(join_parts "${_line2_parts[@]}")"
+fi
+
+
+# ---------------------------------------------------------------------------
+# Line 3: cp ━━──┸───── 21% ↺18d00h • gha ╾───┸───── 3% ↺18d00h
+# ---------------------------------------------------------------------------
+_line3_parts=()
+
+gh_cache_entry "cp" "copilot" "$_ttl_copilot"
+if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
+
+gh_cache_entry "gha" "actions" "$_ttl_actions"
+if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
+
+if (( _need_refresh )); then start_refresh; fi
+
+if (( ${#_line3_parts[@]} > 0 )); then
+  printf '\n%s' "$(join_parts "${_line3_parts[@]}")"
 fi
