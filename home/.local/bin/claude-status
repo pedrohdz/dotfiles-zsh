@@ -51,6 +51,17 @@ _cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-status"
 _ttl_copilot=300     # seconds
 _ttl_actions=900
 
+# Row icons (Nerd Font).  Written as UTF-8 byte escapes, not \u, so they work
+# under LC_ALL=C.  Set CLAUDE_STATUS_ICONS=0 where there is no Nerd Font.
+#   claude: nf-md-space_invaders (U+F0BC9)   github: nf-md-github (U+F02A4)
+_icon_color="$_cyan"
+_icon_claude=""
+_icon_github=""
+if [[ "${CLAUDE_STATUS_ICONS:-1}" != "0" ]]; then
+  _icon_claude="${_icon_color}"$'\xf3\xb0\xaf\x89'"${_reset} "
+  _icon_github="${_icon_color}"$'\xf3\xb0\x8a\xa4'"${_reset} "
+fi
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -302,7 +313,7 @@ _entry=$(rate_entry "7d" "$_rate_7d_pct" "$_rate_7d_at" "$_window_7d")
 if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
 
 if (( ${#_line2_parts[@]} > 0 )); then
-  printf '\n%s' "$(join_parts "${_line2_parts[@]}")"
+  printf '\n%s%s' "$_icon_claude" "$(join_parts "${_line2_parts[@]}")"
 fi
 
 
@@ -320,5 +331,5 @@ if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
 if (( _need_refresh )); then start_refresh; fi
 
 if (( ${#_line3_parts[@]} > 0 )); then
-  printf '\n%s' "$(join_parts "${_line3_parts[@]}")"
+  printf '\n%s%s' "$_icon_github" "$(join_parts "${_line3_parts[@]}")"
 fi
