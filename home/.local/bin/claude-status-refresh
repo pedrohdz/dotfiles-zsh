@@ -9,9 +9,9 @@ set -o pipefail
 # Cache refresher for claude-status.  Fetches GitHub Copilot quota and GitHub
 # Actions minutes and writes one small file per source into the cache dir:
 #
-#   $XDG_CACHE_HOME/claude-status/{copilot,actions}    (one TSV line)
+#   $XDG_CACHE_HOME/claude-status/<account>/{copilot,actions}    (one TSV line)
 #       fetched_epoch  used_pct  reset_epoch  window_secs
-#   $XDG_CACHE_HOME/claude-status/{copilot,actions}.next
+#   $XDG_CACHE_HOME/claude-status/<account>/{copilot,actions}.next
 #       epoch before which claude-status must not start another refresh
 #
 # claude-status only ever reads these files.  It starts this script in the
@@ -27,7 +27,13 @@ set -o pipefail
 # Usage: claude-status-refresh [--force]    (--force ignores the intervals)
 # ---------------------------------------------------------------------------
 
-_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-status"
+# Per-account cache: claude-status passes the directory in
+# CLAUDE_STATUS_CACHE_DIR.  Run by hand, work it out the same way it does.
+_acct="${AGENT_HARNESS_ACCOUNT:-}"
+if [[ -z "$_acct" && -n "${CLAUDE_CONFIG_DIR:-}" ]]; then _acct="${CLAUDE_CONFIG_DIR##*/}"; fi
+_acct="${_acct//[^A-Za-z0-9._-]/_}"
+case "$_acct" in ""|.|..) _acct="default" ;; esac
+_cache_dir="${CLAUDE_STATUS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-status/$_acct}"
 _ttl_copilot=300      # seconds
 _ttl_actions=900
 _allowance="${CLAUDE_STATUS_ACTIONS_MINUTES:-2000}"
@@ -95,10 +101,13 @@ gh_api() {
 }
 
 # fail NAME: keep the last good data, back off before the next attempt.
-# Rate-limit and permission errors (403/429) wait longer.
+# "No access" (401, 403, 404) waits an hour, rate limiting (429) ten minutes,
+# and any other failure (5xx, network, bad JSON) fifteen minutes.
 fail() {
   local _wait=900
-  if grep -qE 'HTTP (403|429)' "$_err" 2>/dev/null; then _wait=3600; fi
+  if   grep -qE 'HTTP (401|403|404)' "$_err" 2>/dev/null; then _wait=3600
+  elif grep -qE 'HTTP 429'           "$_err" 2>/dev/null; then _wait=600
+  fi
   set_next "$1" $(( $(now) + _wait ))
 }
 

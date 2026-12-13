@@ -55,7 +55,7 @@ _window_5h=18000     # 5 hours, in seconds
 _window_7d=604800    # 7 days, in seconds
 
 # Refresher cache (see claude-status-refresh; keep the intervals in sync).
-_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-status"
+# (_cache_dir is set below, once the account is known: the cache is per account.)
 _ttl_copilot=300     # seconds
 _ttl_actions=900
 
@@ -323,9 +323,9 @@ start_refresh() {
   fi
   [[ -x "$_bin" ]] || return 0
   if command -v setsid >/dev/null 2>&1; then
-    setsid "$_bin" </dev/null >/dev/null 2>&1 &
+    CLAUDE_STATUS_CACHE_DIR="$_cache_dir" setsid "$_bin" </dev/null >/dev/null 2>&1 &
   else
-    ( "$_bin" </dev/null >/dev/null 2>&1 & )
+    ( CLAUDE_STATUS_CACHE_DIR="$_cache_dir" "$_bin" </dev/null >/dev/null 2>&1 & )
   fi
   disown 2>/dev/null || true
   return 0
@@ -381,6 +381,13 @@ _account="${AGENT_HARNESS_ACCOUNT:-}"
 if [[ -z "$_account" && -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
   _account="${CLAUDE_CONFIG_DIR##*/}"
 fi
+
+# The GitHub bars belong to the GitHub identity this account runs as, so each
+# account gets its own cache directory.  claude-status-refresh is told which
+# one (CLAUDE_STATUS_CACHE_DIR) and works it out the same way when run by hand.
+_account_key="${_account//[^A-Za-z0-9._-]/_}"
+case "$_account_key" in ""|.|..) _account_key="default" ;; esac
+_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-status/${_account_key:-default}"
 
 # Git branch
 _branch=""
