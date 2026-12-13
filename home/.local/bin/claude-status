@@ -163,17 +163,39 @@ usage_bar() {
 
 # rate_entry LABEL PCT RESETS_AT WINDOW_SECS
 # One rate-limit entry: label, bar with time marker, percent, time to reset.
+#
+# Entries are padded to a fixed width (27 cells) so that columns line up
+# between rows; see entry_pad.  Trailing padding is trimmed by rtrim.
 rate_entry() {
-  local _label="$1" _pct _left _el _out
+  local _label="$1" _pct _left _el _out _txt _lbl _pad
   _pct=$(norm_pct "$2")
   if [[ -z "$_pct" ]]; then return 0; fi
   _left=$(secs_until "$3")
   _el=$(elapsed_pct "$_left" "$4")
-  _out="${_dim}${_label}${_reset} $(usage_bar "$_pct" "$_el")"
+  printf -v _lbl '%-3s' "$_label"
+  _out="${_dim}${_lbl}${_reset} $(usage_bar "$_pct" "$_el")"
   if [[ -n "$_left" ]]; then
-    _out+=" ${_dim}↺$(format_left "$_left")${_reset}"
+    _txt=$(format_left "$_left")
+    _pad=$(entry_pad $(( 6 - ${#_txt} )))
+    _out+="$(entry_pad $(( 3 - ${#_pct} ))) ${_dim}↺${_txt}${_reset}${_pad}"
+  else
+    _out+="$(entry_pad $(( 3 - ${#_pct} + 8 )))"
   fi
   printf '%s' "$_out"
+}
+
+# entry_pad N: N spaces (none if N is zero or negative).
+entry_pad() {
+  local _n="$1" _s=""
+  if (( _n > 0 )); then printf -v _s '%*s' "$_n" ''; fi
+  printf '%s' "$_s"
+}
+
+# rtrim TEXT: TEXT without trailing spaces.
+rtrim() {
+  local _s="$1"
+  while [[ "$_s" == *" " ]]; do _s="${_s%" "}"; done
+  printf '%s' "$_s"
 }
 
 # gh_cache_entry LABEL NAME TTL
@@ -303,7 +325,8 @@ _line2_parts=()
 
 _ctx_norm=$(norm_pct "$_ctx_pct")
 if [[ -n "$_ctx_norm" ]]; then
-  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")")
+  # Same width as a rate_entry with a reset time, so the columns line up.
+  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")$(entry_pad $(( 3 - ${#_ctx_norm} + 8 )))")
 fi
 
 _entry=$(rate_entry "5h" "$_rate_5h_pct" "$_rate_5h_at" "$_window_5h")
@@ -313,7 +336,7 @@ _entry=$(rate_entry "7d" "$_rate_7d_pct" "$_rate_7d_at" "$_window_7d")
 if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
 
 if (( ${#_line2_parts[@]} > 0 )); then
-  printf '\n%s%s' "$_icon_claude" "$(join_parts "${_line2_parts[@]}")"
+  printf '\n%s%s' "$_icon_claude" "$(rtrim "$(join_parts "${_line2_parts[@]}")")"
 fi
 
 
@@ -331,5 +354,5 @@ if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
 if (( _need_refresh )); then start_refresh; fi
 
 if (( ${#_line3_parts[@]} > 0 )); then
-  printf '\n%s%s' "$_icon_github" "$(join_parts "${_line3_parts[@]}")"
+  printf '\n%s%s' "$_icon_github" "$(rtrim "$(join_parts "${_line3_parts[@]}")")"
 fi
