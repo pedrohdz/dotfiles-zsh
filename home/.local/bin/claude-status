@@ -158,7 +158,8 @@ usage_bar() {
     if (( _i == _mark )); then _bar+="$_m"; else _bar+="$_g"; fi
   done
 
-  printf '%s%s%s %d%%' "$_color" "$_bar" "$_reset" "$_pct"
+  # Percentage right-aligned in 4 cells ("  5%", " 73%", "100%").
+  printf '%s%s%s %3d%%' "$_color" "$_bar" "$_reset" "$_pct"
 }
 
 # rate_entry LABEL PCT RESETS_AT WINDOW_SECS
@@ -177,9 +178,9 @@ rate_entry() {
   if [[ -n "$_left" ]]; then
     _txt=$(format_left "$_left")
     _pad=$(entry_pad $(( 6 - ${#_txt} )))
-    _out+="$(entry_pad $(( 3 - ${#_pct} ))) ${_dim}↺${_txt}${_reset}${_pad}"
+    _out+=" ${_dim}↺${_txt}${_reset}${_pad}"
   else
-    _out+="$(entry_pad $(( 3 - ${#_pct} + 8 )))"
+    _out+="$(entry_pad 8)"
   fi
   printf '%s' "$_out"
 }
@@ -250,6 +251,18 @@ start_refresh() {
   fi
   disown 2>/dev/null || true
   return 0
+}
+
+# join_bars PART...: bar entries are fixed-width columns, so they are separated
+# by a plain gutter, not the dotted separator used on the first line.
+_bar_gutter="   "
+join_bars() {
+  local _out="" _part
+  for _part in "$@"; do
+    if [[ -n "$_out" ]]; then _out+="$_bar_gutter"; fi
+    _out+="$_part"
+  done
+  printf '%s' "$_out"
 }
 
 join_parts() {
@@ -333,7 +346,7 @@ _line2_parts=()
 _ctx_norm=$(norm_pct "$_ctx_pct")
 if [[ -n "$_ctx_norm" ]]; then
   # Same width as a rate_entry with a reset time, so the columns line up.
-  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")$(entry_pad $(( 3 - ${#_ctx_norm} + 8 )))")
+  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")$(entry_pad 8)")
 fi
 
 _entry=$(rate_entry "5h" "$_rate_5h_pct" "$_rate_5h_at" "$_window_5h")
@@ -343,7 +356,7 @@ _entry=$(rate_entry "7d" "$_rate_7d_pct" "$_rate_7d_at" "$_window_7d")
 if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
 
 if (( ${#_line2_parts[@]} > 0 )); then
-  printf '\n%s%s' "$_icon_claude" "$(rtrim "$(join_parts "${_line2_parts[@]}")")"
+  printf '\n%s%s' "$_icon_claude" "$(rtrim "$(join_bars "${_line2_parts[@]}")")"
 fi
 
 
@@ -361,5 +374,5 @@ if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
 if (( _need_refresh )); then start_refresh; fi
 
 if (( ${#_line3_parts[@]} > 0 )); then
-  printf '\n%s%s' "$_icon_github" "$(rtrim "$(join_parts "${_line3_parts[@]}")")"
+  printf '\n%s%s' "$_icon_github" "$(rtrim "$(join_bars "${_line3_parts[@]}")")"
 fi
