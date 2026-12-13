@@ -68,7 +68,9 @@ _w_col3=5
 _icon_color="$_cyan"
 _icon_claude=""
 _icon_github=""
+_icon_branch=""     # same as p10k's POWERLEVEL9K_VCS_BRANCH_ICON (' ')
 if [[ "${CLAUDE_STATUS_ICONS:-1}" != "0" ]]; then
+  _icon_branch=$'\xef\x84\xa6 '
   _icon_claude="${_icon_color}"$'\xf3\xb0\xaf\x89'"${_reset} "
   _icon_github="${_icon_color}"$'\xf3\xb0\x8a\xa4'"${_reset} "
 fi
@@ -179,8 +181,7 @@ usage_bar() {
     if (( _i == _mark )); then _bar+="$_m"; else _bar+="$_g"; fi
   done
 
-  # Percentage right-aligned in 4 cells ("  5%", " 73%", "100%").
-  printf '%s%s%s %3d%%' "$_color" "$_bar" "$_reset" "$_pct"
+  printf '%s%s%s %d%%' "$_color" "$_bar" "$_reset" "$_pct"
 }
 
 # rate_entry LABEL PCT RESETS_AT WINDOW_SECS [TEXT_WIDTH [days]]
@@ -203,10 +204,12 @@ rate_entry() {
     if [[ "${6:-}" == "days" ]]; then _txt=$(format_days "$_left")
     else                              _txt=$(format_left "$_left")
     fi
-    _pad=$(entry_pad $(( _w - ${#_txt} )))
+    # All padding goes at the end so the percentage and the arrow each follow
+    # the bar with a single space; the column still ends at a fixed width.
+    _pad=$(entry_pad $(( 3 - ${#_pct} + _w - ${#_txt} )))
     _out+=" ${_dim}↺${_txt}${_reset}${_pad}"
   else
-    _out+="$(entry_pad $(( _w + 2 )))"
+    _out+="$(entry_pad $(( 3 - ${#_pct} + _w + 2 )))"
   fi
   printf '%s' "$_out"
 }
@@ -384,7 +387,7 @@ fi
 if [[ -n "$_model_effort" ]]; then _line1_parts+=("$_model_effort"); fi
 
 _loc="$_display_cwd"
-if [[ -n "$_branch" ]]; then _loc+=" ${_yellow}(${_branch})${_reset}"; fi
+if [[ -n "$_branch" ]]; then _loc+=" ${_icon_branch}${_branch}"; fi
 if [[ -n "$_loc"    ]]; then _line1_parts+=("$_loc"); fi
 
 if (( ${#_line1_parts[@]} > 0 )); then
@@ -400,7 +403,7 @@ _line2_parts=()
 _ctx_norm=$(norm_pct "$_ctx_pct")
 if [[ -n "$_ctx_norm" ]]; then
   # Same width as a rate_entry with a reset time, so the columns line up.
-  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")$(entry_pad $(( _w_col1 + 2 )))")
+  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")$(entry_pad $(( 3 - ${#_ctx_norm} + _w_col1 + 2 )))")
 fi
 
 _entry=$(rate_entry "5h" "$_rate_5h_pct" "$_rate_5h_at" "$_window_5h" "$_w_col2")
