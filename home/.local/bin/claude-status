@@ -33,7 +33,9 @@ set -o nounset
 _input=$(cat)
 
 _bold=$'\033[1m'
-_dim=$'\033[2m'
+# "Dim" text (path, branch, model, labels, reset times, cost) is a fixed grey
+# (256-colour 246), not the terminal's faint attribute, which is too faint.
+_dim=$'\033[38;5;246m'
 _reset=$'\033[0m'
 _cyan=$'\033[36m'
 _yellow=$'\033[33m'
@@ -411,9 +413,14 @@ if [[ -n "$_model_effort" ]]; then
 fi
 if [[ -n "$_head" ]]; then _line1_parts+=("$_head"); fi
 
-_loc="$_display_cwd"
-if [[ -n "$_branch" ]]; then _loc+=" ${_icon_branch}${_branch}"; fi
-if [[ -n "$_loc"    ]]; then _line1_parts+=("$_loc"); fi
+# Path and branch share the "dim" text colour with the labels, model and cost.
+_loc=""
+if [[ -n "$_display_cwd" ]]; then _loc="${_dim}${_display_cwd}${_reset}"; fi
+if [[ -n "$_branch" ]]; then
+  if [[ -n "$_loc" ]]; then _loc+=" "; fi
+  _loc+="${_dim}${_icon_branch}${_branch}${_reset}"
+fi
+if [[ -n "$_loc" ]]; then _line1_parts+=("$_loc"); fi
 
 if (( ${#_line1_parts[@]} > 0 )); then
   printf '%s' "$(join_parts "${_line1_parts[@]}")"
