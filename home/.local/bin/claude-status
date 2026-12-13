@@ -9,7 +9,7 @@ set -o nounset
 # Reads the JSON context object from stdin; prints two status lines:
 #   Line 1: [account] • model • effort • ~/cwd (branch)
 #   Line 2: ctx ━━╾───── 38% • 5h ━━━━┻━── 73% ↺2h15m • 7d ━━┻╾──── 23% ↺4d02h
-#   Line 3: cp ━━──┸───── 21% ↺18d00h • gha ╾───┸───── 3% ↺18d00h
+#   Line 3: cp ━━──┸───── 21% ↺18d   gha ╾───┸───── 3% ↺18d
 #
 # Bars are 10 cells wide with half-cell resolution (20 steps):
 #   ━ full cell   ╾ half cell   ─ empty cell
@@ -50,6 +50,13 @@ _window_7d=604800    # 7 days, in seconds
 _cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-status"
 _ttl_copilot=300     # seconds
 _ttl_actions=900
+
+# Width of the reset-time text in each column of the bar rows (the 2d04h /
+# 2h15m part after the arrow).  Column 1 is ctx / cp, which only ever shows
+# days (18d); columns 2 and 3 are 5h / gha and 7d.
+_w_col1=3
+_w_col2=5
+_w_col3=5
 
 # Row icons (Nerd Font).  Written as UTF-8 byte escapes, not \u, so they work
 # under LC_ALL=C.  Set CLAUDE_STATUS_ICONS=0 where there is no Nerd Font.
@@ -111,6 +118,16 @@ elapsed_pct() {
   printf '%d' "$_pct"
 }
 
+# Coarse version for slow-moving quotas (monthly): 18d / 7h / 12m / now
+format_days() {
+  local _s="$1"
+  if   (( _s <= 0 ));     then printf 'now'
+  elif (( _s >= 86400 )); then printf '%dd' $(( _s / 86400 ))
+  elif (( _s >= 3600 ));  then printf '%dh' $(( _s / 3600 ))
+  else                         printf '%dm' $(( _s / 60 ))
+  fi
+}
+
 # 2d04h / 2h15m / 12m / now
 format_left() {
   local _s="$1" _d _h _m
@@ -162,13 +179,16 @@ usage_bar() {
   printf '%s%s%s %3d%%' "$_color" "$_bar" "$_reset" "$_pct"
 }
 
-# rate_entry LABEL PCT RESETS_AT WINDOW_SECS
+# rate_entry LABEL PCT RESETS_AT WINDOW_SECS [TEXT_WIDTH [days]]
 # One rate-limit entry: label, bar with time marker, percent, time to reset.
+# TEXT_WIDTH is the width of the column's reset-time text (default 6); with
+# "days" the time is shown coarsely (18d) instead of 2d04h / 2h15m.
 #
-# Entries are padded to a fixed width (27 cells) so that columns line up
-# between rows; see entry_pad.  Trailing padding is trimmed by rtrim.
+# Entries are padded to their column's fixed width so that columns line up
+# between rows; see entry_pad and _w_col*.  Trailing padding is trimmed by
+# rtrim.
 rate_entry() {
-  local _label="$1" _pct _left _el _out _txt _lbl _pad
+  local _label="$1" _pct _left _el _out _txt _lbl _pad _w="${5:-6}"
   _pct=$(norm_pct "$2")
   if [[ -z "$_pct" ]]; then return 0; fi
   _left=$(secs_until "$3")
@@ -176,11 +196,13 @@ rate_entry() {
   printf -v _lbl '%-3s' "$_label"
   _out="${_dim}${_lbl}${_reset} $(usage_bar "$_pct" "$_el")"
   if [[ -n "$_left" ]]; then
-    _txt=$(format_left "$_left")
-    _pad=$(entry_pad $(( 6 - ${#_txt} )))
+    if [[ "${6:-}" == "days" ]]; then _txt=$(format_days "$_left")
+    else                              _txt=$(format_left "$_left")
+    fi
+    _pad=$(entry_pad $(( _w - ${#_txt} )))
     _out+=" ${_dim}↺${_txt}${_reset}${_pad}"
   else
-    _out+="$(entry_pad 8)"
+    _out+="$(entry_pad $(( _w + 2 )))"
   fi
   printf '%s' "$_out"
 }
@@ -199,14 +221,15 @@ rtrim() {
   printf '%s' "$_s"
 }
 
-# gh_cache_entry LABEL NAME TTL
+# gh_cache_entry LABEL NAME TTL TEXT_WIDTH
 # Draw a bar from the refresher's cache into _gh_entry (empty if there is
 # nothing to show), and set _need_refresh=1 if the data is stale and no
-# backoff is in force.  Uses builtins only, so it adds no processes.
+# backoff is in force.  Uses builtins only, so it adds no processes.  These
+# are monthly quotas, so the reset time is shown in whole days (18d).
 _need_refresh=0
 _gh_entry=""
 gh_cache_entry() {
-  local _label="$1" _name="$2" _ttl="$3"
+  local _label="$1" _name="$2" _ttl="$3" _tw="$4"
   # Beware: bash locals are dynamically scoped, so none of these may reuse a
   # global name (e.g. _reset, the colour code) that rate_entry also reads.
   local _file="$_cache_dir/$2" _now _fetched="" _pct="" _reset_at="" _window="" _next=0
@@ -225,7 +248,7 @@ gh_cache_entry() {
 
   [[ "$_fetched" =~ ^[0-9]+$ && "$_window" =~ ^[0-9]+$ ]] || return 0
   if (( _window == 0 )); then return 0; fi
-  _gh_entry=$(rate_entry "$_label" "$_pct" "$_reset_at" "$_window")
+  _gh_entry=$(rate_entry "$_label" "$_pct" "$_reset_at" "$_window" "$_tw" days)
   if [[ -n "$_gh_entry" ]] && (( _now - _fetched > _ttl * 3 )); then
     _gh_entry+="${_dim}?${_reset}"
   fi
@@ -346,13 +369,13 @@ _line2_parts=()
 _ctx_norm=$(norm_pct "$_ctx_pct")
 if [[ -n "$_ctx_norm" ]]; then
   # Same width as a rate_entry with a reset time, so the columns line up.
-  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")$(entry_pad 8)")
+  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")$(entry_pad $(( _w_col1 + 2 )))")
 fi
 
-_entry=$(rate_entry "5h" "$_rate_5h_pct" "$_rate_5h_at" "$_window_5h")
+_entry=$(rate_entry "5h" "$_rate_5h_pct" "$_rate_5h_at" "$_window_5h" "$_w_col2")
 if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
 
-_entry=$(rate_entry "7d" "$_rate_7d_pct" "$_rate_7d_at" "$_window_7d")
+_entry=$(rate_entry "7d" "$_rate_7d_pct" "$_rate_7d_at" "$_window_7d" "$_w_col3")
 if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
 
 if (( ${#_line2_parts[@]} > 0 )); then
@@ -361,14 +384,14 @@ fi
 
 
 # ---------------------------------------------------------------------------
-# Line 3: cp ━━──┸───── 21% ↺18d00h • gha ╾───┸───── 3% ↺18d00h
+# Line 3: cp ━━──┸───── 21% ↺18d   gha ╾───┸───── 3% ↺18d
 # ---------------------------------------------------------------------------
 _line3_parts=()
 
-gh_cache_entry "cp" "copilot" "$_ttl_copilot"
+gh_cache_entry "cp" "copilot" "$_ttl_copilot" "$_w_col1"
 if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
 
-gh_cache_entry "gha" "actions" "$_ttl_actions"
+gh_cache_entry "gha" "actions" "$_ttl_actions" "$_w_col2"
 if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
 
 if (( _need_refresh )); then start_refresh; fi
