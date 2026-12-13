@@ -33,6 +33,9 @@ set -o nounset
 _input=$(cat)
 
 _bold=$'\033[1m'
+# The unconsumed part of every bar (256-colour grey 244).
+_empty_color=$'\033[38;5;244m'
+
 # "Dim" text (path, branch, model, labels, reset times, cost) is a fixed grey
 # (256-colour 246), not the terminal's faint attribute, which is too faint.
 _dim=$'\033[38;5;246m'
@@ -177,8 +180,13 @@ usage_bar() {
     fi
   fi
 
+  # Everything to the right of the consumed part (the empty cells, and the time
+  # marker when it falls there) is drawn in grey; the half cell at the edge
+  # still belongs to the consumed part.
+  local _edge=$(( _full + _half ))
   local _bar="" _i _g _m
   for (( _i = 0; _i < _width; _i++ )); do
+    if (( _i == _edge )); then _bar+="$_empty_color"; fi
     if   (( _i < _full ));                then _g="━"; _m="┻"
     elif (( _i == _full && _half == 1 )); then _g="╾"; _m="┹"
     else                                       _g="─"; _m="┸"
