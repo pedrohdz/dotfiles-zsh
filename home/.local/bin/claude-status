@@ -245,6 +245,20 @@ shorten_cwd() {
   _display_cwd="…/${_rest}"
 }
 
+# format_cost USD: "$1.23" (or "$123" from $100 up).  Prints nothing for a
+# missing, non-numeric or zero value.
+format_cost() {
+  local _v="${1:-}" _t
+  [[ "$_v" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+  if [[ "$_v" =~ ^0*(\.0*)?$ ]]; then return 0; fi
+  printf -v _t '%.2f' "$_v"          # rounded first, so 99.999 counts as 100
+  if [[ "${_t%.*}" =~ ^[0-9]{3,}$ ]]; then
+    printf '$%.0f' "$_v"
+  else
+    printf '$%s' "$_t"
+  fi
+}
+
 # rtrim TEXT: TEXT without trailing spaces.
 rtrim() {
   local _s="$1"
@@ -334,10 +348,10 @@ join_parts() {
 # separator so empty fields survive and values may contain spaces)
 # ---------------------------------------------------------------------------
 _model="" _cwd="" _effort="" _ctx_pct=""
-_rate_5h_pct="" _rate_5h_at="" _rate_7d_pct="" _rate_7d_at=""
+_rate_5h_pct="" _rate_5h_at="" _rate_7d_pct="" _rate_7d_at="" _cost=""
 
 IFS=$'\x1f' read -r _model _cwd _effort _ctx_pct \
-    _rate_5h_pct _rate_5h_at _rate_7d_pct _rate_7d_at \
+    _rate_5h_pct _rate_5h_at _rate_7d_pct _rate_7d_at _cost \
   < <(jq -r '[
         .model.display_name,
         .workspace.current_dir,
@@ -346,7 +360,8 @@ IFS=$'\x1f' read -r _model _cwd _effort _ctx_pct \
         .rate_limits.five_hour.used_percentage,
         .rate_limits.five_hour.resets_at,
         .rate_limits.seven_day.used_percentage,
-        .rate_limits.seven_day.resets_at
+        .rate_limits.seven_day.resets_at,
+        .cost.total_cost_usd
       ] | map(. // "" | tostring) | join("\u001f")' <<< "$_input" 2>/dev/null) \
   || true
 
@@ -421,6 +436,10 @@ if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
 
 _entry=$(rate_entry "7d" "$_rate_7d_pct" "$_rate_7d_at" "$_window_7d" "$_w_col3")
 if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
+
+# Session cost, as a plain dim last column.
+_entry=$(format_cost "$_cost")
+if [[ -n "$_entry" ]]; then _line2_parts+=("${_dim}${_entry}${_reset}"); fi
 
 if (( ${#_line2_parts[@]} > 0 )); then
   printf '\n%s%s' "$_icon_claude" "$(rtrim "$(join_bars "${_line2_parts[@]}")")"
