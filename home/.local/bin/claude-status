@@ -51,6 +51,10 @@ _cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-status"
 _ttl_copilot=300     # seconds
 _ttl_actions=900
 
+# How many trailing path components of the working directory to show on line 1
+# (0 = show the whole path).  Override with CLAUDE_STATUS_CWD_DEPTH.
+_cwd_depth="${CLAUDE_STATUS_CWD_DEPTH:-2}"
+
 # Width of the reset-time text in each column of the bar rows (the 2d04h /
 # 2h15m part after the arrow).  Column 1 is ctx / cp, which only ever shows
 # days (18d); columns 2 and 3 are 5h / gha and 7d.
@@ -214,6 +218,27 @@ entry_pad() {
   printf '%s' "$_s"
 }
 
+# shorten_cwd: shorten _display_cwd in place to its last _cwd_depth path
+# components, with a leading "…/" when something was cut.  Paths that already
+# fit (including "~" and "/") are left alone, and a depth of 0 turns it off.
+# Works on the variable directly so it costs no subshell.
+shorten_cwd() {
+  local _rest="$_display_cwd" _slashes _count _drop _i
+  if ! [[ "$_cwd_depth" =~ ^[0-9]+$ ]] || (( _cwd_depth == 0 )); then return 0; fi
+  case "$_rest" in
+    "~"|"~/"*) _rest="${_rest#\~}" ;;
+  esac
+  _rest="${_rest#/}"
+  _rest="${_rest%/}"
+  if [[ -z "$_rest" ]]; then return 0; fi
+  _slashes="${_rest//[^\/]/}"
+  _count=$(( ${#_slashes} + 1 ))
+  if (( _count <= _cwd_depth )); then return 0; fi
+  _drop=$(( _count - _cwd_depth ))
+  for (( _i = 0; _i < _drop; _i++ )); do _rest="${_rest#*/}"; done
+  _display_cwd="…/${_rest}"
+}
+
 # rtrim TEXT: TEXT without trailing spaces.
 rtrim() {
   local _s="$1"
@@ -333,7 +358,13 @@ if [[ -n "$_cwd" ]]; then
 fi
 
 # Collapse $HOME to ~
-_display_cwd="${_cwd/#$HOME/\~}"
+_display_cwd="$_cwd"
+if [[ -n "${HOME:-}" ]]; then
+  case "$_cwd" in
+    "$HOME"|"$HOME"/*) _display_cwd="~${_cwd#"$HOME"}" ;;   # not /home/pedroX
+  esac
+fi
+shorten_cwd
 
 
 # ---------------------------------------------------------------------------
