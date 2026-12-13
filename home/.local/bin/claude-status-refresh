@@ -1,0 +1,206 @@
+#! /usr/bin/env bash
+
+set -o nounset
+set -o pipefail
+# No errexit: every failure is handled explicitly and must never leave a
+# half-written cache behind.
+
+# ---------------------------------------------------------------------------
+# Cache refresher for claude-status.  Fetches GitHub Copilot quota and GitHub
+# Actions minutes and writes one small file per source into the cache dir:
+#
+#   $XDG_CACHE_HOME/claude-status/<account>/{copilot,actions}    (one TSV line)
+#       fetched_epoch  used_pct  reset_epoch  window_secs
+#   $XDG_CACHE_HOME/claude-status/<account>/{copilot,actions}.next
+#       epoch before which claude-status must not start another refresh
+#
+# claude-status only ever reads these files.  It starts this script in the
+# background when a file is stale; a lock keeps concurrent runs to one.
+#
+# Auth: whatever `gh` uses (GH_TOKEN or `gh auth login`).  Actions minutes
+# need the "Plan" account permission (read); Copilot needs nothing extra.
+#
+# Settings (environment):
+#   CLAUDE_STATUS_ACTIONS_MINUTES   monthly included Actions minutes
+#                                   (default 2000, the GitHub Free allowance)
+#
+# Usage: claude-status-refresh [--force]    (--force ignores the intervals)
+# ---------------------------------------------------------------------------
+
+# Per-account cache: claude-status passes the directory in
+# CLAUDE_STATUS_CACHE_DIR.  Run by hand, work it out the same way it does.
+_acct="${AGENT_HARNESS_ACCOUNT:-}"
+if [[ -z "$_acct" && -n "${CLAUDE_CONFIG_DIR:-}" ]]; then _acct="${CLAUDE_CONFIG_DIR##*/}"; fi
+_acct="${_acct//[^A-Za-z0-9._-]/_}"
+case "$_acct" in ""|.|..) _acct="default" ;; esac
+_cache_dir="${CLAUDE_STATUS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-status/$_acct}"
+_ttl_copilot=300      # seconds
+_ttl_actions=900
+_allowance="${CLAUDE_STATUS_ACTIONS_MINUTES:-2000}"
+
+_force=0
+case "${1:-}" in
+  "")      ;;
+  --force) _force=1 ;;
+  *)       echo "usage: claude-status-refresh [--force]" >&2; exit 2 ;;
+esac
+
+if ! [[ "$_allowance" =~ ^[0-9]+$ ]] || (( _allowance <= 0 )); then
+  _allowance=2000
+fi
+
+command -v gh >/dev/null 2>&1 || exit 0
+command -v jq >/dev/null 2>&1 || exit 0
+mkdir -p "$_cache_dir" 2>/dev/null || exit 0
+
+
+# ---------------------------------------------------------------------------
+# Lock: mkdir is atomic and portable (flock is not on macOS).  A lock older
+# than two minutes is assumed to belong to a killed process and is replaced.
+# ---------------------------------------------------------------------------
+_lock="$_cache_dir/lock"
+if ! mkdir "$_lock" 2>/dev/null; then
+  if [[ -n "$(find "$_lock" -maxdepth 0 -mmin +2 2>/dev/null)" ]]; then
+    rmdir "$_lock" 2>/dev/null
+    mkdir "$_lock" 2>/dev/null || exit 0
+  else
+    exit 0
+  fi
+fi
+_err="$_cache_dir/err.$$"
+trap 'rm -f "$_err"; rmdir "$_lock" 2>/dev/null' EXIT
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+now() { printf '%(%s)T' -1; }
+
+# write_file NAME CONTENT: atomic replace, so readers never see half a file.
+write_file() {
+  local _f="$_cache_dir/$1"
+  printf '%s\n' "$2" > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f"
+}
+
+set_next() { write_file "$1.next" "$2"; }
+
+# is_fresh NAME TTL: true if the data file is younger than TTL seconds.
+is_fresh() {
+  local _fetched=""
+  if [[ -r "$_cache_dir/$1" ]]; then
+    IFS=$'\t' read -r _fetched _ < "$_cache_dir/$1" || true
+  fi
+  [[ "$_fetched" =~ ^[0-9]+$ ]] && (( $(now) - _fetched < $2 ))
+}
+
+_to=()
+if command -v timeout >/dev/null 2>&1; then _to=(timeout 20); fi
+
+gh_api() {
+  ${_to[@]+"${_to[@]}"} gh api -H "X-GitHub-Api-Version: 2022-11-28" "$@" 2>"$_err"
+}
+
+# fail NAME: keep the last good data, back off before the next attempt.
+# "No access" (401, 403, 404) waits an hour, rate limiting (429) ten minutes,
+# and any other failure (5xx, network, bad JSON) fifteen minutes.
+fail() {
+  local _wait=900
+  if   grep -qE 'HTTP (401|403|404)' "$_err" 2>/dev/null; then _wait=3600
+  elif grep -qE 'HTTP 429'           "$_err" 2>/dev/null; then _wait=600
+  fi
+  set_next "$1" $(( $(now) + _wait ))
+}
+
+get_login() {
+  local _login=""
+  if [[ -r "$_cache_dir/login" ]]; then read -r _login < "$_cache_dir/login" || true; fi
+  if [[ -z "$_login" ]]; then
+    _login=$(gh_api /user --jq .login) || return 1
+    [[ "$_login" =~ ^[A-Za-z0-9-]+$ ]] || return 1
+    write_file login "$_login"
+  fi
+  printf '%s' "$_login"
+}
+
+
+# ---------------------------------------------------------------------------
+# GitHub Copilot: premium requests used this month.
+# Quota snapshot -> used% = 100 - percent_remaining; the cycle runs from the
+# first of the month to quota_reset_date.  Plans with unlimited premium
+# requests have nothing to show, so the file is removed.
+# ---------------------------------------------------------------------------
+refresh_copilot() {
+  local _json _line
+  if (( ! _force )) && is_fresh copilot "$_ttl_copilot"; then return 0; fi
+  set_next copilot $(( $(now) + 120 ))     # in progress: keep others away
+
+  if ! _json=$(gh_api /copilot_internal/user); then fail copilot; return 0; fi
+  if ! _line=$(jq -r --argjson now "$(now)" '
+        .quota_snapshots.premium_interactions as $q
+        | (.quota_reset_date // "") as $d
+        | select(
+            ($q | type) == "object"
+            and ($q.unlimited != true)
+            and (($q.percent_remaining | type) == "number")
+            and ($d | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
+          )
+        | ($d | split("-") | map(tonumber)) as [$y, $m, $day]
+        | ([$y, $m - 1, $day, 0, 0, 0, 0, 0] | mktime) as $reset
+        | (if $m == 1 then [$y - 1, 11, $day, 0, 0, 0, 0, 0]
+           else [$y, $m - 2, $day, 0, 0, 0, 0, 0] end | mktime) as $start
+        | [$now, (100 - $q.percent_remaining), $reset, ($reset - $start)]
+        | @tsv' <<< "$_json" 2>/dev/null); then
+    fail copilot; return 0
+  fi
+
+  if [[ -z "$_line" ]]; then
+    rm -f "$_cache_dir/copilot"
+    set_next copilot $(( $(now) + 21600 ))
+    return 0
+  fi
+  write_file copilot "$_line"
+  set_next copilot 0
+}
+
+
+# ---------------------------------------------------------------------------
+# GitHub Actions: minutes used this month against the included allowance.
+# Source: the user billing usage summary (public preview).  Windows and macOS
+# minutes count 2x and 10x against the allowance.
+# ---------------------------------------------------------------------------
+refresh_actions() {
+  local _login _json _line
+  if (( ! _force )) && is_fresh actions "$_ttl_actions"; then return 0; fi
+  set_next actions $(( $(now) + 120 ))
+
+  if ! _login=$(get_login); then fail actions; return 0; fi
+  if ! _json=$(gh_api "/users/$_login/settings/billing/usage/summary"); then
+    fail actions; return 0
+  fi
+  if ! _line=$(jq -r --argjson now "$(now)" --argjson allow "$_allowance" '
+        .timePeriod.year as $y
+        | .timePeriod.month as $m
+        | select(($y | type) == "number" and ($m | type) == "number")
+        | ([ .usageItems[]?
+             | select(.product == "Actions" and .unitType == "minutes")
+             | .grossQuantity
+               * (if   (.sku // "" | test("macos"))   then 10
+                  elif (.sku // "" | test("windows")) then 2
+                  else 1 end)
+           ] | add // 0) as $used
+        | ([$y, $m - 1, 1, 0, 0, 0, 0, 0] | mktime) as $start
+        | (if $m == 12 then [$y + 1, 0, 1, 0, 0, 0, 0, 0]
+           else [$y, $m, 1, 0, 0, 0, 0, 0] end | mktime) as $end
+        | [$now, ($used * 100 / $allow), $end, ($end - $start)]
+        | @tsv' <<< "$_json" 2>/dev/null) || [[ -z "$_line" ]]; then
+    fail actions; return 0
+  fi
+
+  write_file actions "$_line"
+  set_next actions 0
+}
+
+
+refresh_copilot
+refresh_actions
+exit 0

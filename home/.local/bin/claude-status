@@ -8,13 +8,37 @@ set -o nounset
 # Claude Code status line script.
 # Reads the JSON context object from stdin; prints two status lines:
 #   Line 1: [account] • model • effort • ~/cwd (branch)
-#   Line 2: ctx ▬▬▬─ 38% • 5h ▬▬▬▬ 73% ↺2h15m • 7d ▬─── 23%
+#   Line 2: ctx ━━╾───── 38% • 5h ━━━━┻━── 73% ↺2h15m • 7d ━━┻╾──── 23% ↺4d02h
+#   Line 3: cp ━━──┸───── 21% ↺18d   gha ╾───┸───── 3% ↺18d
+#
+# Bars are 10 cells wide with half-cell resolution (20 steps):
+#   ━ full cell   ╾ half cell   ─ empty cell
+# Rate-limit bars also carry a time marker showing how far through the window
+# we are, drawn as an inverted T in the bar's own colour:
+#   ┻ over a full cell   ┹ over a half cell   ┸ over an empty cell
+# Fill ahead of the marker means usage is running ahead of the clock.
+#
+# Rate-limit bar colour is by pace (usage vs. time elapsed):
+#   green: usage <= elapsed;  yellow: <= 1.3x elapsed;  red: above that.
+# Before 5% of the window has elapsed, pace is meaningless, so it (and the
+# ctx bar, which has no time axis) uses fixed thresholds: 50% / 80%.
+#
+# The cp (GitHub Copilot premium requests) and gha (GitHub Actions minutes)
+# bars come from a cache written by claude-status-refresh.  This script never
+# touches the network: it reads two tiny files, and when one is stale it starts
+# the refresher in the background and carries on.  A bar is hidden until its
+# first refresh succeeds, and gets a trailing "?" when its data is old.
 # ---------------------------------------------------------------------------
 
 _input=$(cat)
 
 _bold=$'\033[1m'
-_dim=$'\033[2m'
+# The unconsumed part of every bar (256-colour grey 244).
+_empty_color=$'\033[38;5;244m'
+
+# "Dim" text (path, branch, model, labels, reset times, cost) is a fixed grey
+# (256-colour 246), not the terminal's faint attribute, which is too faint.
+_dim=$'\033[38;5;246m'
 _reset=$'\033[0m'
 _cyan=$'\033[36m'
 _yellow=$'\033[33m'
@@ -22,7 +46,42 @@ _green=$'\033[32m'
 _red=$'\033[31m'
 _magenta=$'\033[35m'
 _blue=$'\033[34m'
-_sep=" ${_blue}⏺${_reset} "
+# Line 1 separator: a short bar (U+01C0, never full height, so it can't touch
+# the rows above and below) in bright blue.
+_bright_blue=$'\033[94m'
+_sep=" ${_bright_blue}ǀ${_reset} "
+
+_window_5h=18000     # 5 hours, in seconds
+_window_7d=604800    # 7 days, in seconds
+
+# Refresher cache (see claude-status-refresh; keep the intervals in sync).
+# (_cache_dir is set below, once the account is known: the cache is per account.)
+_ttl_copilot=300     # seconds
+_ttl_actions=900
+
+# How many trailing path components of the working directory to show on line 1
+# (0 = show the whole path).  Override with CLAUDE_STATUS_CWD_DEPTH.
+_cwd_depth="${CLAUDE_STATUS_CWD_DEPTH:-2}"
+
+# Width of the reset-time text in each column of the bar rows (the 2d04h /
+# 2h15m part after the arrow).  Column 1 is ctx / cp, which only ever shows
+# days (18d); columns 2 and 3 are 5h / gha and 7d.
+_w_col1=3
+_w_col2=5
+_w_col3=5
+
+# Row icons (Nerd Font).  Written as UTF-8 byte escapes, not \u, so they work
+# under LC_ALL=C.  Set CLAUDE_STATUS_ICONS=0 where there is no Nerd Font.
+#   claude: nf-md-space_invaders (U+F0BC9)   github: nf-md-github (U+F02A4)
+_icon_color="$_cyan"
+_icon_claude=""
+_icon_github=""
+_icon_branch=""     # same as p10k's POWERLEVEL9K_VCS_BRANCH_ICON (' ')
+if [[ "${CLAUDE_STATUS_ICONS:-1}" != "0" ]]; then
+  _icon_branch=$'\xef\x84\xa6 '
+  _icon_claude="${_icon_color}"$'\xf3\xb0\xaf\x89'"${_reset} "
+  _icon_github="${_icon_color}"$'\xf3\xb0\x8a\xa4'"${_reset} "
+fi
 
 
 # ---------------------------------------------------------------------------
@@ -39,45 +98,255 @@ effort_colored() {
   esac
 }
 
-usage_bar() {
-  local _pct="${1:-0}" _width=8
-  _pct="${_pct%.*}"
-  local _filled=$(( (_pct * _width + 50) / 100 ))
-  local _bar="" _i
+# Print a percentage as an integer clamped to 0-100; print nothing if the
+# input is empty or not a non-negative number.
+norm_pct() {
+  local _v="${1:-}"
+  [[ "$_v" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+  _v="${_v%.*}"
+  _v=$(( 10#$_v ))
+  if (( _v > 100 )); then _v=100; fi
+  printf '%d' "$_v"
+}
 
-  for (( _i = 0; _i < _width; _i++ )); do
-    if (( _i < _filled )); then _bar+="▬"; else _bar+="─"; fi
-  done
+# Seconds remaining until a reset time given as epoch seconds or milliseconds.
+# Prints nothing if the value is missing or not numeric.
+secs_until() {
+  local _at="${1:-}" _now
+  [[ "$_at" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+  _at="${_at%.*}"
+  # auto-detect: values > 1e12 are milliseconds, otherwise seconds
+  if (( _at > 1000000000000 )); then _at=$(( _at / 1000 )); fi
+  printf -v _now '%(%s)T' -1
+  printf '%d' $(( _at - _now ))
+}
+
+# Percent (0-100) of a window already elapsed, from the seconds remaining.
+# Prints nothing if the remaining time is unknown.
+elapsed_pct() {
+  local _left="${1:-}" _window="$2" _pct
+  [[ "$_left" =~ ^-?[0-9]+$ ]] || return 0
+  _pct=$(( (_window - _left) * 100 / _window ))
+  if (( _pct < 0 ));   then _pct=0;   fi
+  if (( _pct > 100 )); then _pct=100; fi
+  printf '%d' "$_pct"
+}
+
+# Coarse version for slow-moving quotas (monthly): 18d / 7h / 12m / now
+format_days() {
+  local _s="$1"
+  if   (( _s <= 0 ));     then printf 'now'
+  elif (( _s >= 86400 )); then printf '%dd' $(( _s / 86400 ))
+  elif (( _s >= 3600 ));  then printf '%dh' $(( _s / 3600 ))
+  else                         printf '%dm' $(( _s / 60 ))
+  fi
+}
+
+# 2d04h / 2h15m / 12m / now
+format_left() {
+  local _s="$1" _d _h _m
+  if (( _s <= 0 )); then printf 'now'; return 0; fi
+  _d=$(( _s / 86400 ))
+  _h=$(( (_s % 86400) / 3600 ))
+  _m=$(( (_s % 3600) / 60 ))
+  if   (( _d > 0 )); then printf '%dd%02dh' "$_d" "$_h"
+  elif (( _h > 0 )); then printf '%dh%02dm' "$_h" "$_m"
+  else                    printf '%dm' "$_m"
+  fi
+}
+
+# usage_bar PCT [ELAPSED_PCT]
+# PCT is an integer 0-100.  With ELAPSED_PCT a time marker is drawn and the
+# colour is by pace; without it, the colour is by fixed thresholds.
+usage_bar() {
+  local _pct="$1" _el="${2:-}" _width=10
+  local _halves=$(( (_pct * _width * 2 + 50) / 100 ))
+  local _full=$(( _halves / 2 )) _half=$(( _halves % 2 ))
+
+  local _mark=-1
+  if [[ -n "$_el" ]]; then
+    _mark=$(( _el * _width / 100 ))
+    if (( _mark > _width - 1 )); then _mark=$(( _width - 1 )); fi
+  fi
 
   local _color="$_green"
-  (( _pct >= 50 )) && _color="$_yellow"
-  (( _pct >= 80 )) && _color="$_red"
+  if [[ -n "$_el" ]] && (( _el >= 5 )); then
+    if   (( _pct * 100 > _el * 130 )); then _color="$_red"
+    elif (( _pct       > _el       )); then _color="$_yellow"
+    fi
+  else
+    if   (( _pct >= 80 )); then _color="$_red"
+    elif (( _pct >= 50 )); then _color="$_yellow"
+    fi
+  fi
+
+  # Everything to the right of the consumed part (the empty cells, and the time
+  # marker when it falls there) is drawn in grey; the half cell at the edge
+  # still belongs to the consumed part.
+  local _edge=$(( _full + _half ))
+  local _bar="" _i _g _m
+  for (( _i = 0; _i < _width; _i++ )); do
+    if (( _i == _edge )); then _bar+="$_empty_color"; fi
+    if   (( _i < _full ));                then _g="━"; _m="┻"
+    elif (( _i == _full && _half == 1 )); then _g="╾"; _m="┹"
+    else                                       _g="─"; _m="┸"
+    fi
+    if (( _i == _mark )); then _bar+="$_m"; else _bar+="$_g"; fi
+  done
 
   printf '%s%s%s %d%%' "$_color" "$_bar" "$_reset" "$_pct"
 }
 
-resets_in() {
-  local _ms="${1:-}"
-  [[ -z "$_ms" || "$_ms" == "null" ]] && return
-  local _now _secs _remaining _h _m
-  _now=$(date +%s)
-  # auto-detect: values > 1e12 are milliseconds, otherwise seconds
-  if (( _ms > 1000000000000 )); then
-    _secs=$(( _ms / 1000 ))
+# rate_entry LABEL PCT RESETS_AT WINDOW_SECS [TEXT_WIDTH [days]]
+# One rate-limit entry: label, bar with time marker, percent, time to reset.
+# TEXT_WIDTH is the width of the column's reset-time text (default 6); with
+# "days" the time is shown coarsely (18d) instead of 2d04h / 2h15m.
+#
+# Entries are padded to their column's fixed width so that columns line up
+# between rows; see entry_pad and _w_col*.  Trailing padding is trimmed by
+# rtrim.
+rate_entry() {
+  local _label="$1" _pct _left _el _out _txt _lbl _pad _w="${5:-6}"
+  _pct=$(norm_pct "$2")
+  if [[ -z "$_pct" ]]; then return 0; fi
+  _left=$(secs_until "$3")
+  _el=$(elapsed_pct "$_left" "$4")
+  printf -v _lbl '%-3s' "$_label"
+  _out="${_dim}${_lbl}${_reset} $(usage_bar "$_pct" "$_el")"
+  if [[ -n "$_left" ]]; then
+    if [[ "${6:-}" == "days" ]]; then _txt=$(format_days "$_left")
+    else                              _txt=$(format_left "$_left")
+    fi
+    # All padding goes at the end so the percentage and the arrow each follow
+    # the bar with a single space; the column still ends at a fixed width.
+    _pad=$(entry_pad $(( 3 - ${#_pct} + _w - ${#_txt} )))
+    _out+=" ${_dim}↺${_txt}${_reset}${_pad}"
   else
-    _secs=$_ms
+    _out+="$(entry_pad $(( 3 - ${#_pct} + _w + 2 )))"
   fi
-  _remaining=$(( _secs - _now ))
-  (( _remaining <= 0 )) && printf 'now' && return
-  _h=$(( _remaining / 3600 ))
-  _m=$(( (_remaining % 3600) / 60 ))
-  (( _h > 0 )) && printf '%dh%02dm' "$_h" "$_m" || printf '%dm' "$_m"
+  printf '%s' "$_out"
+}
+
+# entry_pad N: N spaces (none if N is zero or negative).
+entry_pad() {
+  local _n="$1" _s=""
+  if (( _n > 0 )); then printf -v _s '%*s' "$_n" ''; fi
+  printf '%s' "$_s"
+}
+
+# shorten_cwd: shorten _display_cwd in place to its last _cwd_depth path
+# components, with a leading "…/" when something was cut.  Paths that already
+# fit (including "~" and "/") are left alone, and a depth of 0 turns it off.
+# Works on the variable directly so it costs no subshell.
+shorten_cwd() {
+  local _rest="$_display_cwd" _slashes _count _drop _i
+  if ! [[ "$_cwd_depth" =~ ^[0-9]+$ ]] || (( _cwd_depth == 0 )); then return 0; fi
+  case "$_rest" in
+    "~"|"~/"*) _rest="${_rest#\~}" ;;
+  esac
+  _rest="${_rest#/}"
+  _rest="${_rest%/}"
+  if [[ -z "$_rest" ]]; then return 0; fi
+  _slashes="${_rest//[^\/]/}"
+  _count=$(( ${#_slashes} + 1 ))
+  if (( _count <= _cwd_depth )); then return 0; fi
+  _drop=$(( _count - _cwd_depth ))
+  for (( _i = 0; _i < _drop; _i++ )); do _rest="${_rest#*/}"; done
+  _display_cwd="…/${_rest}"
+}
+
+# format_cost USD: "$1.23" (or "$123" from $100 up).  Prints nothing for a
+# missing, non-numeric or zero value.
+format_cost() {
+  local _v="${1:-}" _t
+  [[ "$_v" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+  if [[ "$_v" =~ ^0*(\.0*)?$ ]]; then return 0; fi
+  printf -v _t '%.2f' "$_v"          # rounded first, so 99.999 counts as 100
+  if [[ "${_t%.*}" =~ ^[0-9]{3,}$ ]]; then
+    printf '$%.0f' "$_v"
+  else
+    printf '$%s' "$_t"
+  fi
+}
+
+# rtrim TEXT: TEXT without trailing spaces.
+rtrim() {
+  local _s="$1"
+  while [[ "$_s" == *" " ]]; do _s="${_s%" "}"; done
+  printf '%s' "$_s"
+}
+
+# gh_cache_entry LABEL NAME TTL TEXT_WIDTH
+# Draw a bar from the refresher's cache into _gh_entry (empty if there is
+# nothing to show), and set _need_refresh=1 if the data is stale and no
+# backoff is in force.  Uses builtins only, so it adds no processes.  These
+# are monthly quotas, so the reset time is shown in whole days (18d).
+_need_refresh=0
+_gh_entry=""
+gh_cache_entry() {
+  local _label="$1" _name="$2" _ttl="$3" _tw="$4"
+  # Beware: bash locals are dynamically scoped, so none of these may reuse a
+  # global name (e.g. _reset, the colour code) that rate_entry also reads.
+  local _file="$_cache_dir/$2" _now _fetched="" _pct="" _reset_at="" _window="" _next=0
+  _gh_entry=""
+  printf -v _now '%(%s)T' -1
+
+  if [[ -r "$_file" ]]; then
+    IFS=$'\t' read -r _fetched _pct _reset_at _window < "$_file" || true
+  fi
+  if [[ -r "$_file.next" ]]; then read -r _next < "$_file.next" || true; fi
+  [[ "$_next" =~ ^[0-9]+$ ]] || _next=0
+
+  if [[ ! "$_fetched" =~ ^[0-9]+$ ]] || (( _now - _fetched >= _ttl )); then
+    if (( _now >= _next )); then _need_refresh=1; fi
+  fi
+
+  [[ "$_fetched" =~ ^[0-9]+$ && "$_window" =~ ^[0-9]+$ ]] || return 0
+  if (( _window == 0 )); then return 0; fi
+  _gh_entry=$(rate_entry "$_label" "$_pct" "$_reset_at" "$_window" "$_tw" days)
+  if [[ -n "$_gh_entry" ]] && (( _now - _fetched > _ttl * 3 )); then
+    _gh_entry+="${_dim}?${_reset}"
+  fi
+}
+
+# Start claude-status-refresh fully detached: no inherited stdin/stdout/stderr
+# (Claude Code waits for the output pipe to close) and, where setsid exists,
+# its own session so a cancelled status line run can't take it down.
+# Looks next to this script first, then follows this script's own symlink.
+start_refresh() {
+  local _src="${BASH_SOURCE[0]}" _bin _t
+  _bin="${_src%/*}/claude-status-refresh"
+  if [[ ! -x "$_bin" && -L "$_src" ]]; then
+    _t=$(readlink "$_src") || return 0
+    case "$_t" in /*) ;; *) _t="${_src%/*}/$_t" ;; esac
+    _bin="${_t%/*}/claude-status-refresh"
+  fi
+  [[ -x "$_bin" ]] || return 0
+  if command -v setsid >/dev/null 2>&1; then
+    CLAUDE_STATUS_CACHE_DIR="$_cache_dir" setsid "$_bin" </dev/null >/dev/null 2>&1 &
+  else
+    ( CLAUDE_STATUS_CACHE_DIR="$_cache_dir" "$_bin" </dev/null >/dev/null 2>&1 & )
+  fi
+  disown 2>/dev/null || true
+  return 0
+}
+
+# join_bars PART...: bar entries are fixed-width columns, so they are separated
+# by a plain gutter, not the dotted separator used on the first line.
+_bar_gutter="   "
+join_bars() {
+  local _out="" _part
+  for _part in "$@"; do
+    if [[ -n "$_out" ]]; then _out+="$_bar_gutter"; fi
+    _out+="$_part"
+  done
+  printf '%s' "$_out"
 }
 
 join_parts() {
   local _out="" _part
   for _part in "$@"; do
-    [[ -n "$_out" ]] && _out+="$_sep"
+    if [[ -n "$_out" ]]; then _out+="$_sep"; fi
     _out+="$_part"
   done
   printf '%s' "$_out"
@@ -85,27 +354,55 @@ join_parts() {
 
 
 # ---------------------------------------------------------------------------
-# Extract data from JSON
+# Extract data from JSON (one jq call; fields split on the ASCII unit
+# separator so empty fields survive and values may contain spaces)
 # ---------------------------------------------------------------------------
-_model=$(      jq -r '.model.display_name                    // ""' <<< "$_input")
-_cwd=$(        jq -r '.workspace.current_dir                 // ""' <<< "$_input")
-_effort=$(     jq -r '.effort.level                          // ""' <<< "$_input")
-_ctx_pct=$(    jq -r '.context_window.used_percentage        // ""' <<< "$_input")
-_rate_5h_pct=$(jq -r '.rate_limits.five_hour.used_percentage // ""' <<< "$_input")
-_rate_5h_at=$( jq -r '.rate_limits.five_hour.resets_at      // ""' <<< "$_input")
-_rate_7d_pct=$(jq -r '.rate_limits.seven_day.used_percentage // ""' <<< "$_input")
+_model="" _cwd="" _effort="" _ctx_pct=""
+_rate_5h_pct="" _rate_5h_at="" _rate_7d_pct="" _rate_7d_at="" _cost=""
+
+IFS=$'\x1f' read -r _model _cwd _effort _ctx_pct \
+    _rate_5h_pct _rate_5h_at _rate_7d_pct _rate_7d_at _cost \
+  < <(jq -r '[
+        .model.display_name,
+        .workspace.current_dir,
+        .effort.level,
+        .context_window.used_percentage,
+        .rate_limits.five_hour.used_percentage,
+        .rate_limits.five_hour.resets_at,
+        .rate_limits.seven_day.used_percentage,
+        .rate_limits.seven_day.resets_at,
+        .cost.total_cost_usd
+      ] | map(. // "" | tostring) | join("\u001f")' <<< "$_input" 2>/dev/null) \
+  || true
 
 # Account name: AGENT_HARNESS_ACCOUNT (set by agent-harness-wrapper) if present,
 # else the last component of CLAUDE_CONFIG_DIR (the claude-account layout).
 _account="${AGENT_HARNESS_ACCOUNT:-}"
-[[ -z "$_account" && -n "${CLAUDE_CONFIG_DIR:-}" ]] && _account="${CLAUDE_CONFIG_DIR##*/}"
+if [[ -z "$_account" && -n "${CLAUDE_CONFIG_DIR:-}" ]]; then
+  _account="${CLAUDE_CONFIG_DIR##*/}"
+fi
+
+# The GitHub bars belong to the GitHub identity this account runs as, so each
+# account gets its own cache directory.  claude-status-refresh is told which
+# one (CLAUDE_STATUS_CACHE_DIR) and works it out the same way when run by hand.
+_account_key="${_account//[^A-Za-z0-9._-]/_}"
+case "$_account_key" in ""|.|..) _account_key="default" ;; esac
+_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-status/${_account_key:-default}"
 
 # Git branch
 _branch=""
-[[ -n "$_cwd" ]] && _branch=$(git -C "$_cwd" branch --show-current 2>/dev/null || true)
+if [[ -n "$_cwd" ]]; then
+  _branch=$(git -C "$_cwd" branch --show-current 2>/dev/null || true)
+fi
 
 # Collapse $HOME to ~
-_display_cwd="${_cwd/#$HOME/\~}"
+_display_cwd="$_cwd"
+if [[ -n "${HOME:-}" ]]; then
+  case "$_cwd" in
+    "$HOME"|"$HOME"/*) _display_cwd="~${_cwd#"$HOME"}" ;;   # not /home/pedroX
+  esac
+fi
+shorten_cwd
 
 
 # ---------------------------------------------------------------------------
@@ -113,33 +410,77 @@ _display_cwd="${_cwd/#$HOME/\~}"
 # ---------------------------------------------------------------------------
 _line1_parts=()
 
-[[ -n "$_account" ]] && _line1_parts+=("${_bold}${_cyan}[${_account}]${_reset}")
-[[ -n "$_model"   ]] && _line1_parts+=("${_dim}${_model}${_reset}")
-[[ -n "$_effort"  ]] && _line1_parts+=("$(effort_colored "$_effort")")
+# Account and model/effort form one item, separated by a plain space:
+# "[drounin] Sonnet 5.5/med".
+_head=""
+if [[ -n "$_account" ]]; then _head="${_bold}${_cyan}[${_account}]${_reset}"; fi
+# Model and effort are one item: "Sonnet 5.5/med", the slash dim and only the
+# effort coloured.  Either half may be missing.
+_model_effort=""
+if [[ -n "$_model" ]]; then _model_effort="${_dim}${_model}${_reset}"; fi
+if [[ -n "$_effort" ]]; then
+  if [[ -n "$_model_effort" ]]; then _model_effort+="${_dim}/${_reset}"; fi
+  _model_effort+="$(effort_colored "$_effort")"
+fi
+if [[ -n "$_model_effort" ]]; then
+  if [[ -n "$_head" ]]; then _head+=" "; fi
+  _head+="$_model_effort"
+fi
+if [[ -n "$_head" ]]; then _line1_parts+=("$_head"); fi
 
-_loc="$_display_cwd"
-[[ -n "$_branch"  ]] && _loc+=" ${_yellow}(${_branch})${_reset}"
-[[ -n "$_loc"     ]] && _line1_parts+=("$_loc")
+# Path and branch share the "dim" text colour with the labels, model and cost.
+_loc=""
+if [[ -n "$_display_cwd" ]]; then _loc="${_dim}${_display_cwd}${_reset}"; fi
+if [[ -n "$_branch" ]]; then
+  if [[ -n "$_loc" ]]; then _loc+=" "; fi
+  _loc+="${_dim}${_icon_branch}${_branch}${_reset}"
+fi
+if [[ -n "$_loc" ]]; then _line1_parts+=("$_loc"); fi
 
-printf '%s' "$(join_parts "${_line1_parts[@]}")"
+if (( ${#_line1_parts[@]} > 0 )); then
+  printf '%s' "$(join_parts "${_line1_parts[@]}")"
+fi
 
 
 # ---------------------------------------------------------------------------
-# Line 2: ctx ▬▬▬─ 38% • 5h ▬▬▬▬ 73% ↺2h15m • 7d ▬─── 23%
+# Line 2: ctx ━━╾───── 38% • 5h ━━━━┻━── 73% ↺2h15m • 7d ━━┻╾──── 23% ↺4d02h
 # ---------------------------------------------------------------------------
 _line2_parts=()
 
-[[ -n "$_ctx_pct" ]] && _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_pct")")
-
-if [[ -n "$_rate_5h_pct" ]]; then
-  _reset_str=$(resets_in "$_rate_5h_at")
-  _entry="${_dim}5h${_reset} $(usage_bar "$_rate_5h_pct")"
-  [[ -n "$_reset_str" ]] && _entry+=" ${_dim}↺${_reset_str}${_reset}"
-  _line2_parts+=("$_entry")
+_ctx_norm=$(norm_pct "$_ctx_pct")
+if [[ -n "$_ctx_norm" ]]; then
+  # Same width as a rate_entry with a reset time, so the columns line up.
+  _line2_parts+=("${_dim}ctx${_reset} $(usage_bar "$_ctx_norm")$(entry_pad $(( 3 - ${#_ctx_norm} + _w_col1 + 2 )))")
 fi
 
-[[ -n "$_rate_7d_pct" ]] && _line2_parts+=("${_dim}7d${_reset} $(usage_bar "$_rate_7d_pct")")
+_entry=$(rate_entry "5h" "$_rate_5h_pct" "$_rate_5h_at" "$_window_5h" "$_w_col2")
+if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
+
+_entry=$(rate_entry "7d" "$_rate_7d_pct" "$_rate_7d_at" "$_window_7d" "$_w_col3")
+if [[ -n "$_entry" ]]; then _line2_parts+=("$_entry"); fi
+
+# Session cost, as a plain dim last column.
+_entry=$(format_cost "$_cost")
+if [[ -n "$_entry" ]]; then _line2_parts+=("${_dim}${_entry}${_reset}"); fi
 
 if (( ${#_line2_parts[@]} > 0 )); then
-  printf '\n%s' "$(join_parts "${_line2_parts[@]}")"
+  printf '\n%s%s' "$_icon_claude" "$(rtrim "$(join_bars "${_line2_parts[@]}")")"
+fi
+
+
+# ---------------------------------------------------------------------------
+# Line 3: cp ━━──┸───── 21% ↺18d   gha ╾───┸───── 3% ↺18d
+# ---------------------------------------------------------------------------
+_line3_parts=()
+
+gh_cache_entry "cp" "copilot" "$_ttl_copilot" "$_w_col1"
+if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
+
+gh_cache_entry "gha" "actions" "$_ttl_actions" "$_w_col2"
+if [[ -n "$_gh_entry" ]]; then _line3_parts+=("$_gh_entry"); fi
+
+if (( _need_refresh )); then start_refresh; fi
+
+if (( ${#_line3_parts[@]} > 0 )); then
+  printf '\n%s%s' "$_icon_github" "$(rtrim "$(join_bars "${_line3_parts[@]}")")"
 fi
