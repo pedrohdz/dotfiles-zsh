@@ -306,8 +306,15 @@ _display_cwd="${_cwd/#$HOME/\~}"
 _line1_parts=()
 
 if [[ -n "$_account" ]]; then _line1_parts+=("${_bold}${_cyan}[${_account}]${_reset}"); fi
-if [[ -n "$_model"   ]]; then _line1_parts+=("${_dim}${_model}${_reset}"); fi
-if [[ -n "$_effort"  ]]; then _line1_parts+=("$(effort_colored "$_effort")"); fi
+# Model and effort are one item: "Sonnet 5.5/med", the slash dim and only the
+# effort coloured.  Either half may be missing.
+_model_effort=""
+if [[ -n "$_model" ]]; then _model_effort="${_dim}${_model}${_reset}"; fi
+if [[ -n "$_effort" ]]; then
+  if [[ -n "$_model_effort" ]]; then _model_effort+="${_dim}/${_reset}"; fi
+  _model_effort+="$(effort_colored "$_effort")"
+fi
+if [[ -n "$_model_effort" ]]; then _line1_parts+=("$_model_effort"); fi
 
 _loc="$_display_cwd"
 if [[ -n "$_branch" ]]; then _loc+=" ${_yellow}(${_branch})${_reset}"; fi
