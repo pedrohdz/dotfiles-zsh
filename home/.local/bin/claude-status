@@ -41,7 +41,10 @@ _green=$'\033[32m'
 _red=$'\033[31m'
 _magenta=$'\033[35m'
 _blue=$'\033[34m'
-_sep=" ${_blue}⏺${_reset} "
+# Line 1 separator: a short bar (U+01C0, never full height, so it can't touch
+# the rows above and below) in bright blue.
+_bright_blue=$'\033[94m'
+_sep=" ${_bright_blue}ǀ${_reset} "
 
 _window_5h=18000     # 5 hours, in seconds
 _window_7d=604800    # 7 days, in seconds
@@ -375,7 +378,10 @@ shorten_cwd
 # ---------------------------------------------------------------------------
 _line1_parts=()
 
-if [[ -n "$_account" ]]; then _line1_parts+=("${_bold}${_cyan}[${_account}]${_reset}"); fi
+# Account and model/effort form one item, separated by a plain space:
+# "[drounin] Sonnet 5.5/med".
+_head=""
+if [[ -n "$_account" ]]; then _head="${_bold}${_cyan}[${_account}]${_reset}"; fi
 # Model and effort are one item: "Sonnet 5.5/med", the slash dim and only the
 # effort coloured.  Either half may be missing.
 _model_effort=""
@@ -384,7 +390,11 @@ if [[ -n "$_effort" ]]; then
   if [[ -n "$_model_effort" ]]; then _model_effort+="${_dim}/${_reset}"; fi
   _model_effort+="$(effort_colored "$_effort")"
 fi
-if [[ -n "$_model_effort" ]]; then _line1_parts+=("$_model_effort"); fi
+if [[ -n "$_model_effort" ]]; then
+  if [[ -n "$_head" ]]; then _head+=" "; fi
+  _head+="$_model_effort"
+fi
+if [[ -n "$_head" ]]; then _line1_parts+=("$_head"); fi
 
 _loc="$_display_cwd"
 if [[ -n "$_branch" ]]; then _loc+=" ${_icon_branch}${_branch}"; fi
