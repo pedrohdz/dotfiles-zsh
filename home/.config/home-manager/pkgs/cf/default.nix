@@ -13,12 +13,12 @@
 #   3. Set npmDepsHash to lib.fakeHash, build, and copy the hash from the error.
 buildNpmPackage (finalAttrs: {
   pname = "cf";
-  version = "1.0.0-beta.18";
+  version = "1.4.0";
   nodejs = nodejs_22;
 
   src = fetchurl {
     url = "https://registry.npmjs.org/cf/-/cf-${finalAttrs.version}.tgz";
-    hash = "sha512-SG9NqB6xEZf/WZm6+E2v0OIY5JA0b9DUgl1VOOlF0D5Y+Nk5PyhHonJOd6K2/g6f261h+Z0FwTEK69c9bfIq4g==";
+    hash = "sha512-GTnhtXyZ8DxHu0Gm7Y1sR+Aqu40M8v1ywq1S6VYVAwMq4lx2+Sjqa7r/y89W63IOspZ25RwDqnE0j2/rv0Shxg==";
   };
 
   # The tarball ships dist/ prebuilt and no lockfile. Its devDependencies are
@@ -31,7 +31,7 @@ buildNpmPackage (finalAttrs: {
     cp ${./package-lock.json} package-lock.json
   '';
 
-  npmDepsHash = "sha256-1zIPeRM2emlCmoGS2ABRQV6lmIqu6LMVrrFWurP0SR0=";
+  npmDepsHash = "sha256-4ARAFzMyelAVN5qsyLC/YLJo8NnEVfucesGsTdoM7Zw=";
   dontNpmBuild = true;
 
   # workerd (via miniflare) and sharp ship prebuilt glibc binaries.
