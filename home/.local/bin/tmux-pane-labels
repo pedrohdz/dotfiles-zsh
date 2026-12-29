@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Show pane-border labels (pane-border-status) only on windows that have more
+# than one pane and whose width+height is above a threshold. Re-evaluates every
+# window in every session, and only touches windows whose state must change.
+#
+#   LABELS_MIN_SUM   threshold on window_width + window_height (default 242)
+#   LABELS_SOCKET    tmux -L socket name (tests only; inside tmux $TMUX is used)
+#   LABELS_LOG       if set, append one "run" line per call and one "set" line
+#                    per change (tests only)
+set -u
+min_sum="${LABELS_MIN_SUM:-242}"
+tmux_cmd=(tmux)
+[ -n "${LABELS_SOCKET:-}" ] && tmux_cmd=(tmux -L "$LABELS_SOCKET")
+[ -n "${LABELS_LOG:-}" ] && echo "run $(date +%s.%N)" >> "$LABELS_LOG"
+
+while read -r id panes w h cur; do
+  want=off
+  if [ "$panes" -gt 1 ] && [ $((w + h)) -gt "$min_sum" ]; then want=top; fi
+  if [ "$cur" != "$want" ]; then
+    "${tmux_cmd[@]}" set-option -w -t "$id" pane-border-status "$want"
+    [ -n "${LABELS_LOG:-}" ] && echo "set $id $want ${w}x${h}" >> "$LABELS_LOG"
+  fi
+done < <("${tmux_cmd[@]}" list-windows -a \
+  -F '#{window_id} #{window_panes} #{window_width} #{window_height} #{pane-border-status}')
