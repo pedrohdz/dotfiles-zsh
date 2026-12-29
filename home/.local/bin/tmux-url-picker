@@ -23,7 +23,11 @@ set -o nounset
 # ---------------------------------------------------------------------------
 
 SCROLLBACK_LINES=${TMUX_URL_LINES:-3000}
-URL_REGEX="https?://[^][:space:]<>\"'\`]+"
+# A URL character is anything but whitespace, quotes, angle brackets and square
+# brackets, or a balanced [...] group (IPv6 hosts, ids[]=1 query strings).  A
+# lone ] is not part of the URL, so "[https://example.com/a]" stops before it.
+URL_CHAR="[^][:space:]<>\"'\`]"
+URL_REGEX="https?://(${URL_CHAR}|\\[${URL_CHAR}*\\])+"
 # choose_url returns this when the user backs out (Esc, or nothing matched).
 EXIT_CANCELLED=3
 
@@ -133,16 +137,18 @@ copy_url()
 # Helpers
 #------------------------------------------------------------------------------
 # The picker runs in a popup that closes as soon as it exits, so messages go
-# to the tmux status line.
+# to the tmux status line.  They can contain text from the pane (a URL), so
+# display-message gets -l: without it tmux expands formats in the text, and a
+# URL containing #(command) would run that command.
 notify()
 {
-  tmux display-message "$1"
+  tmux display-message -l "$1"
 }
 
 die()
 {
   printf 'tmux-url-picker: %s\n' "$1" >&2
-  tmux display-message "tmux-url-picker: $1" 2> /dev/null || true
+  tmux display-message -l "tmux-url-picker: $1" 2> /dev/null || true
   exit 1
 }
 
