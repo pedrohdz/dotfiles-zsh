@@ -1,0 +1,153 @@
+#! /usr/bin/env bash
+
+set -o errexit
+set -o pipefail
+set -o nounset
+
+# ---------------------------------------------------------------------------
+# Pick a URL from a tmux pane and copy it to the clipboard.
+#
+# tmux knows which screen rows are one wrapped line, so `capture-pane -J`
+# returns a long URL (e.g. from `aws sso login`) in one piece, which WezTerm
+# cannot do on its own inside tmux.  Bound to `prefix u` in tmux.conf.
+#
+#   tmux-url-picker PANE_ID    pick a URL from that pane (run inside a popup)
+#   tmux-url-picker --extract  read text on stdin and print its URLs, newest
+#                              first, duplicates removed (works without tmux)
+#
+# Environment:
+#   TMUX_URL_LINES   lines of scrollback to search (default 3000)
+#
+# Needs tmux, fzf and the GNU tools (coreutils for tac, gnugrep, gawk), all
+# installed by home-manager.
+# ---------------------------------------------------------------------------
+
+SCROLLBACK_LINES=${TMUX_URL_LINES:-3000}
+URL_REGEX="https?://[^][:space:]<>\"'\`]+"
+# choose_url returns this when the user backs out (Esc, or nothing matched).
+EXIT_CANCELLED=3
+
+
+#------------------------------------------------------------------------------
+# Core functions
+#------------------------------------------------------------------------------
+main()
+{
+  case ${1:-} in
+    --extract) extract_urls ;;
+    '' | -*) die "usage: tmux-url-picker PANE_ID | --extract" ;;
+    *) pick_url "$1" ;;
+  esac
+}
+
+pick_url()
+{
+  local _pane=$1
+  local _text _urls _url
+
+  [[ $SCROLLBACK_LINES =~ ^[0-9]+$ ]] \
+    || die "TMUX_URL_LINES must be a number, got: $SCROLLBACK_LINES"
+
+  _text=$(capture_pane "$_pane") || die "Unable to read pane $_pane"
+  _urls=$(extract_urls <<< "$_text")
+  if [[ -z $_urls ]]; then
+    notify "No URLs found in this pane"
+    return 0
+  fi
+
+  local _status=0
+  _url=$(choose_url "$_urls") || _status=$?
+  case $_status in
+    0) ;;
+    "$EXIT_CANCELLED") return 0 ;;
+    *) die "Unable to choose a URL (exit $_status); is fzf installed?" ;;
+  esac
+  [[ -n $_url ]] || return 0
+
+  copy_url "$_url"
+}
+
+# Pane text with wrapped lines joined (-J) and scrollback included.
+capture_pane()
+{
+  tmux capture-pane -J -p -S "-$SCROLLBACK_LINES" -t "$1"
+}
+
+# Text on stdin -> URLs on stdout, newest (last in the text) first, no
+# duplicates.  Trailing sentence punctuation is dropped, and so is a closing
+# bracket with no opener inside the URL, so Wikipedia-style ".../Foo_(bar)"
+# survives but "(see https://example.com)." does not pick up ")." .
+extract_urls()
+{
+  { grep -oE "$URL_REGEX" || true; } \
+    | awk '
+        function count(s, re,   n) { n = gsub(re, "&", s); return n }
+        {
+          u = $0
+          while (u ~ /[.,;:!?}>]$/ || (u ~ /\)$/ && count(u, "\\(") < count(u, "\\)")))
+            sub(/.$/, "", u)
+          if (u != "") print u
+        }' \
+    | tac \
+    | awk '!seen[$0]++'
+}
+
+# One candidate is used as is; several go through fzf.  Prints the choice.
+# Returns EXIT_CANCELLED if the user backed out (fzf exits 130 on Esc/Ctrl-C
+# and 1 when nothing matched), and fzf's own status for any real failure.
+choose_url()
+{
+  local _urls=$1
+  local _status=0
+
+  if [[ $_urls != *$'\n'* ]]; then
+    printf '%s\n' "$_urls"
+    return 0
+  fi
+
+  if ! command -v fzf > /dev/null; then
+    printf 'tmux-url-picker: fzf not found\n' >&2
+    return 127
+  fi
+
+  printf '%s\n' "$_urls" \
+    | fzf --no-sort --reverse --prompt 'URL> ' \
+        --header 'Enter: copy   Esc: cancel' \
+    || _status=$?
+
+  case $_status in
+    1 | 130) return "$EXIT_CANCELLED" ;;
+    *) return "$_status" ;;
+  esac
+}
+
+# Into tmux's paste buffer and, with -w, the outer terminal's clipboard (OSC 52).
+copy_url()
+{
+  printf '%s' "$1" | tmux load-buffer -w -
+  notify "Copied: ${1:0:100}"
+}
+
+
+#------------------------------------------------------------------------------
+# Helpers
+#------------------------------------------------------------------------------
+# The picker runs in a popup that closes as soon as it exits, so messages go
+# to the tmux status line.
+notify()
+{
+  tmux display-message "$1"
+}
+
+die()
+{
+  printf 'tmux-url-picker: %s\n' "$1" >&2
+  tmux display-message "tmux-url-picker: $1" 2> /dev/null || true
+  exit 1
+}
+
+
+#------------------------------------------------------------------------------
+# Run!
+#------------------------------------------------------------------------------
+main "$@"
