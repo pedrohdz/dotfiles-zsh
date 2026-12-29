@@ -11,14 +11,14 @@ set -u
 min_sum="${LABELS_MIN_SUM:-242}"
 tmux_cmd=(tmux)
 [ -n "${LABELS_SOCKET:-}" ] && tmux_cmd=(tmux -L "$LABELS_SOCKET")
-[ -n "${LABELS_LOG:-}" ] && echo "run $(date +%s.%N)" >> "$LABELS_LOG"
+[ -z "${LABELS_LOG:-}" ] || echo "run $(date +%s.%N)" >> "$LABELS_LOG"
 
 while read -r id panes w h cur; do
   want=off
   if [ "$panes" -gt 1 ] && [ $((w + h)) -gt "$min_sum" ]; then want=top; fi
   if [ "$cur" != "$want" ]; then
     "${tmux_cmd[@]}" set-option -w -t "$id" pane-border-status "$want"
-    [ -n "${LABELS_LOG:-}" ] && echo "set $id $want ${w}x${h}" >> "$LABELS_LOG"
+    [ -z "${LABELS_LOG:-}" ] || echo "set $id $want ${w}x${h}" >> "$LABELS_LOG"
   fi
 done < <("${tmux_cmd[@]}" list-windows -a \
   -F '#{window_id} #{window_panes} #{window_width} #{window_height} #{pane-border-status}')
