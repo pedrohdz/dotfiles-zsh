@@ -8,6 +8,11 @@ This project is a combination of my old dotfiles:
 - [pedrohdz/dotfiles-bash](https://github.com/pedrohdz/dotfiles-bash)
 
 
+## Follow-ups
+
+Planned work and ideas are tracked in [docs/follow-ups.md](docs/follow-ups.md).
+
+
 ## Upgrade/update cheetsheet
 
 ```shell
