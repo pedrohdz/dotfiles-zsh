@@ -252,8 +252,10 @@ extract() {
   run "$PICKER" %1
   assert_success
   assert_tmux_called 'display-message -l Copied: https://example.com/#(touch${IFS}pwned)'
-  # Every display-message call carries -l.
-  ! grep -E '^display-message ' "$STATE/tmux.log" | grep -vE '^display-message -l '
+  # Every display-message call carries -l, and there is at least one.
+  run grep -E '^display-message ' "$STATE/tmux.log"
+  assert_success
+  refute_line --regexp '^display-message ([^-]|-[^l])'
 }
 
 @test 'the message shows at most the first 100 characters of the URL' {
