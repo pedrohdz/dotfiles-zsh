@@ -93,11 +93,9 @@ Ideas for streamlining `home/.local/bin/tmux-url-picker`.
   yet.
 - [ ] Re-run the pane-label test harness now that the hooks use slot `[100]`.
   It was last run before that change.
-- [ ] Align the two new tmux scripts with
-  `docs/convention-shell-style.md` (strict mode, section banners, `_` locals,
-  `main`).  `tmux-pane-labels` needs the most work.  The BATS tests are in
-  place to catch regressions; `bats -r tests/bats/unit` and
-  `bats -r tests/bats/integration-tmux` must stay green.
+- [x] Align the two new tmux scripts with
+  `docs/convention-shell-style.md`.  Done; the BATS tests in
+  `tests/bats` stay green.
 - [ ] Add `prefix u`, `:labels` and `prefix M-r` to
   `home/.local/share/pedrohdz/dotfiles-zsh/cheat-sheet.md`.
 - [ ] Turn on GitHub secret scanning and push protection for this repository
