@@ -31,7 +31,7 @@ fi
 # Functions
 #------------------------------------------------------------------------------
 main() {
-  local _id _panes _width _height _current _want
+  local _id _panes _width _height _current _want _sum
 
   [[ $LABELS_MIN_SUM =~ ^[0-9]+$ ]] \
     || fatal "LABELS_MIN_SUM must be a number, got: $LABELS_MIN_SUM"
@@ -40,7 +40,9 @@ main() {
 
   while read -r _id _panes _width _height _current; do
     _want=off
-    if [[ $_panes -gt 1 && $((_width + _height)) -gt $LABELS_MIN_SUM ]]; then
+    # 10# keeps a threshold such as 0300 decimal, not octal.
+    _sum=$((_width + _height))
+    if ((_panes > 1 && _sum > 10#$LABELS_MIN_SUM)); then
       _want=top
     fi
     if [[ $_current != "$_want" ]]; then

@@ -110,6 +110,16 @@ set_count() {
 }
 
 
+@test 'a LABELS_MIN_SUM with a leading zero is read as decimal, not octal' {
+  new_session 'sleep 30'
+  split t:0
+
+  # Octal 0250 is 168, which would label the 250 window; decimal 250 does not.
+  LABELS_MIN_SUM=0250 run "$LABELS"
+  assert_success
+  assert_equal "$(border t:0)" off
+}
+
 @test 'a LABELS_MIN_SUM that is not a number is refused before anything changes' {
   new_session 'sleep 30'
   split t:0
