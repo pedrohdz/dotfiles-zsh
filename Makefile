@@ -109,9 +109,10 @@ pre-commit: pre-commit-all
 #------------------------------------------------------------------------------
 # Lint
 #------------------------------------------------------------------------------
+# lint-gitleaks goes first, and .WAIT keeps the rest back under -j.
 ## lint: Run every lint-* check
 .PHONY: lint
-lint: lint-gitleaks lint-makefile lint-nix lint-shellcheck
+lint: lint-gitleaks .WAIT lint-makefile lint-nix lint-shellcheck
 
 ## lint-gitleaks: Scan the staged changes, then the history, for secrets
 ##  Listed first in lint: a leaked secret matters more than a style problem.

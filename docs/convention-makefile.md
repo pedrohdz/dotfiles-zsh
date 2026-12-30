@@ -88,7 +88,8 @@ everything from rule 19 on.
     targets, and never run an interactive target under `-j`.
 18. Compose gates from leaves: `pre-commit-fast` (lint), `pre-commit-slow`
     (the rest) and `pre-commit-all` (fast, `.WAIT`, slow).  Run the secrets
-    check first.
+    check first, with `.WAIT` after it, because prerequisites alone do not
+    order a `-j` run.
 19. Use `include` for a file the Makefile needs and `-include` only for an
     optional one.
 20. Renaming a target means `grep` for the old name and updating every caller
@@ -412,6 +413,13 @@ Do not use `.NOTPARALLEL`; it turns parallelism off for the whole file.
 check first, then the other `lint-*` leaves.  `pre-commit-slow` is the rest.
 `pre-commit-all` runs both, fast first, and `pre-commit` is a short name for
 it.  There is no `all` target; a bare `make` prints help.
+
+Prerequisites alone do not order a `-j` run, so the secrets check gets a
+`.WAIT` after it:
+
+```make
+lint: lint-gitleaks .WAIT lint-makefile lint-nix lint-shellcheck
+```
 
 ### Messages
 
