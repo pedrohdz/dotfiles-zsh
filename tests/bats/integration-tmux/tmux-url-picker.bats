@@ -45,7 +45,8 @@ pane_id() {
 }
 
 @test 'with several URLs on the pane, the one fzf picks is in the buffer' {
-  new_session "printf '%s\\n' https://a.example/1 https://b.example/2; sleep 30"
+  new_session \
+    "printf '%s\\n' https://a.example/1 https://b.example/2; sleep 30"
   wait_for_pane 'b.example/2'
 
   FAKE_FZF_PICK=2 run "$PICKER" "$(pane_id)"

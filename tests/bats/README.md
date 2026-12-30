@@ -6,10 +6,10 @@ inside `nix-shell`.
 
 ## The two directories
 
-| Directory | Starts a tmux server? | Run with |
-|---|---|---|
-| `unit/` | No.  Scripts run against a fake `tmux` and `fzf` on `PATH`. | `bats -r tests/bats/unit` |
-| `integration-tmux/` | Yes, a private one per test.  Only `fzf` is faked. | `bats -r tests/bats/integration-tmux` |
+- **`unit/`** starts no tmux server.  Scripts run against a fake `tmux` and
+  `fzf` on `PATH`.  Run with `bats -r tests/bats/unit`.
+- **`integration-tmux/`** starts a private tmux server per test.  Only `fzf` is
+  faked.  Run with `bats -r tests/bats/integration-tmux`.
 
 `-r` is needed: without it bats reads only files directly in the directory it
 is given.
