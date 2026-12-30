@@ -3,7 +3,7 @@
 Things to do next.  Tick an item when it lands, and move anything that grows
 into a project of its own into its own file.
 
-Last reviewed: 2026-12-29.
+Last reviewed: 2026-12-30.
 
 
 ## Planned
