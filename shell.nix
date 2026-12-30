@@ -32,6 +32,10 @@ pkgs.mkShellNoCC {
     # Secret scanning: make lint-gitleaks
     gitleaks
 
+    # GitHub Actions: make lint-actionlint, make lint-zizmor
+    actionlint
+    zizmor
+
     # nix-instantiate, for make lint-nix.
     nix
 

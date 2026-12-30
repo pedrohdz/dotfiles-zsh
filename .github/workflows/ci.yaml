@@ -1,0 +1,56 @@
+---
+# CI for dotfiles-zsh: the same gate as `make -j pre-commit-all` locally, run
+# inside the repo's nix-shell.  No secrets and no write permissions: the repo
+# is public, so fork pull requests run this too.  Do not switch to
+# pull_request_target or add secrets without rethinking that.
+name: Continuous Integration
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # nix-shell uses this bash instead of resolving <nixpkgs> for one.
+  NIX_BUILD_SHELL: bash
+
+jobs:
+  # The job name is what branch protection matches: do not rename it.
+  pre-commit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # Full history: gitleaks scans it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c  # v32.1.1
+
+      # lint (gitleaks first), then every test suite, including
+      # integration-tmux, which starts its own tmux server.
+      - name: Lint and test (make -j pre-commit-all)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          log_opts=''
+          if [[ "$EVENT_NAME" == 'pull_request' ]]; then
+            git fetch --no-tags origin "$BASE_REF"
+            log_opts="origin/$BASE_REF..HEAD"
+          fi
+          export GITLEAKS_LOG_OPTS="$log_opts"
+          nix-shell --run 'make -j pre-commit-all'

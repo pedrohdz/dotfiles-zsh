@@ -27,6 +27,10 @@ was entered from).
 - `make tests/bats/unit@test-bats`: one BATS suite.  `test-bats` also runs
   `integration-tmux`, which starts a tmux server.
 
+CI (`.github/workflows/ci.yaml`) runs `make -j pre-commit-all` in the
+nix-shell on every pull request and push to `main`.  The job is named
+`pre-commit`; branch protection matches on that name.
+
 Commits need the shell too.  The hook runs `make`, so a commit from a plain
 terminal, an editor or another worktree fails with "Not in the nix-shell"
 until you run `nix-shell` in the checkout you commit from.  The hook is in

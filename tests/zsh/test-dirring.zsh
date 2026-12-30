@@ -18,6 +18,14 @@ source "$_SCRIPT_DIR/../../home/.local/etc/zsh/config.d/800-dirring.zsh"
 
   printf "\nTest working directory: %s" "$_TEST_DIRS\n"
 
+  # `dirs` prints a path under $HOME as ~/..., and the temp directory is
+  # under $HOME on some machines (CI runners).  Point HOME at a sibling
+  # directory, which is not a prefix of the working directory, so the
+  # expected output does not depend on where TMPDIR is.
+  _TEST_HOME="$(mktemp --directory -t $_test_script_name.home.XXXXXX)" \
+    || exit 1
+  export HOME="$_TEST_HOME"
+
   mkdir -p "$_TEST_DIRS/a"
   mkdir -p "$_TEST_DIRS/b"
   mkdir -p "$_TEST_DIRS/c"
@@ -30,6 +38,9 @@ source "$_SCRIPT_DIR/../../home/.local/etc/zsh/config.d/800-dirring.zsh"
 teardown() {
   if [[ -n "$_TEST_DIRS" ]] && [[ -d "$_TEST_DIRS" ]]; then
     rm -Rf "$_TEST_DIRS"
+  fi
+  if [[ -n "$_TEST_HOME" ]] && [[ -d "$_TEST_HOME" ]]; then
+    rm -Rf "$_TEST_HOME"
   fi
 }
 trap teardown EXIT
