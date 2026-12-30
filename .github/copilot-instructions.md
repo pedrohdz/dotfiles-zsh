@@ -3,9 +3,10 @@
 Personal zsh, tmux and home-manager dotfiles; see `README.md`.  These choices
 are deliberate:
 
-- **Shell style** follows `docs/convention-shell-style.md`.  Some older
-  scripts do not comply yet; do not ask for unrelated rewrites in a change
-  that doesn't touch them.
+- **Conventions.**  Some older scripts do not comply yet; do not ask for
+  unrelated rewrites in a change that doesn't touch them.
+  - Shell scripts: `docs/convention-shell-style.md`
+  - BATS tests: `docs/convention-bats.md`
 - **Bash and zsh are both used.**  Executable scripts in `home/.local/bin`
   are bash unless the shebang says otherwise.  Files under
   `home/.local/etc/zsh/config.d` are sourced by zsh: they have no shebang and
