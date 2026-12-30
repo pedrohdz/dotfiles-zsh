@@ -11,7 +11,10 @@ set -o nounset
 # Environment:
 #   SAFE_RM_DIR  The path to remove.  Required.  It is refused when it is
 #                empty or blank, has more than one word, is absolute, has a
-#                `.` or `..` component, or contains `..` anywhere.
+#                `.` or `..` component, contains `..` anywhere, or goes
+#                through a symlink: every component but the last must be a
+#                real directory.  The last one may be a symlink, and then
+#                the link is removed, not what it points to.
 #
 # The name comes in the environment, never on a command line, so a Makefile
 # does not have to quote it.
@@ -24,6 +27,8 @@ SCRIPT_DIR=$(
 source "$SCRIPT_DIR/lib/common.sh"
 
 SAFE_RM_DIR=${SAFE_RM_DIR:-}
+# SAFE_RM_DIR without empty components, such as the one a trailing / leaves.
+REMOVE_PATH=''
 
 
 #------------------------------------------------------------------------------
@@ -35,10 +40,11 @@ refuse() {
 }
 
 # check_name: stop unless SAFE_RM_DIR is one relative path with no . or ..
-# in it.
+# in it and no symlink above its last component.  Sets REMOVE_PATH.
 check_name() {
-  local _part
-  local -a _parts
+  local _part _walk=''
+  local -i _i
+  local -a _parts _names=()
 
   [[ -n "${SAFE_RM_DIR//[[:space:]]/}" ]] \
     || refuse 'the name is empty'
@@ -53,7 +59,18 @@ check_name() {
   for _part in "${_parts[@]}"; do
     [[ "$_part" != '.' ]] \
       || refuse "the path has a '.' component"
+    [[ -z "$_part" ]] || _names+=("$_part")
   done
+
+  # rm follows a symlink in the middle of a path, out of the checkout.
+  for (( _i = 0; _i < ${#_names[@]}; _i++ )); do
+    _walk+="${_names[_i]}"
+    if (( _i < ${#_names[@]} - 1 )) && [[ -L "$_walk" ]]; then
+      refuse "'$_walk' is a symlink"
+    fi
+    _walk+='/'
+  done
+  REMOVE_PATH=${_walk%/}
 }
 
 
@@ -62,5 +79,5 @@ check_name() {
 #------------------------------------------------------------------------------
 check_name
 
-log "removing '$SAFE_RM_DIR'"
-exec rm -rf -- "$SAFE_RM_DIR"
+log "removing '$REMOVE_PATH'"
+exec rm -rf -- "$REMOVE_PATH"

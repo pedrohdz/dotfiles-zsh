@@ -88,6 +88,15 @@ refused() {
   assert_file_exists target/file
 }
 
+@test 'a symlink with a trailing slash is removed, not what it points to' {
+  ln -s target link
+  SAFE_RM_DIR=link/ run "$SAFE_RM"
+  assert_success
+  assert_output --partial ":: removing 'link'"
+  assert_not_exist link
+  assert_file_exists target/file
+}
+
 @test 'a single dot inside a name is fine' {
   mkdir -p .cache/x
   SAFE_RM_DIR=.cache run "$SAFE_RM"
@@ -99,6 +108,28 @@ refused() {
 #------------------------------------------------------------------------------
 # What is refused
 #------------------------------------------------------------------------------
+@test 'a symlink in the middle of the path is refused, and nothing outside goes' {
+  mkdir -p outside/cache
+  touch outside/cache/precious
+  ln -s ../outside work-link
+  mv work-link target/link
+  refused target/link/cache "'target/link' is a symlink"
+  assert_file_exists outside/cache/precious
+}
+
+@test 'a symlink higher up in a deeper path is refused too' {
+  mkdir -p outside/a/b
+  touch outside/a/b/precious
+  ln -s ../outside target/link
+  refused target/link/a/b "'target/link' is a symlink"
+  assert_file_exists outside/a/b/precious
+}
+
+@test 'a symlink to a file in the middle of a path is refused' {
+  ln -s file target/flink
+  refused target/flink/x "'target/flink' is a symlink"
+}
+
 @test 'a missing SAFE_RM_DIR is refused' {
   run "$SAFE_RM"
   assert_failure 1

@@ -111,8 +111,9 @@ everything from rule 19 on.
     is no `distclean`.
 24. A clean recipe removes named directories only: one of the variables in
     rule 21 or a literal tool directory.  It runs `scripts/safe-rm.sh`, which
-    refuses an empty name, more than one word, an absolute path and any `.` or
-    `..` component, and prints what it removes.  The name travels in the
+    refuses an empty name, more than one word, an absolute path, any `.` or
+    `..` component and a symlink above the last component, and prints what it
+    removes.  The name travels in the
     environment (`SAFE_RM_DIR`), never in a command line, so it needs no
     quoting.  A recipe never uses `git clean -x`.
 25. Relocate a tool's cache into `CACHE_DIR` with an exported variable where
@@ -327,7 +328,10 @@ variable, so no quoting is involved: a name such as `a';cmd;#` is one
 directory name and never reaches a shell as code.  `scripts/safe-rm.sh`
 checks the value as a whole.  A value of several words, such as
 `/tmp/x cache`, is refused even though one word of it is fine.  A name with a
-`.` or `..` component, or `..` anywhere, is refused too.  Paths contain no
+`.` or `..` component, or `..` anywhere, is refused too.  So is a path that
+goes through a symlink, such as `link/cache` where `link` points outside the
+checkout, because `rm` would follow it.  A symlink as the last component is
+fine: `rm` removes the link, not what it points to.  Paths contain no
 whitespace (rule 8), so the one-word check costs nothing real.  The script
 prints `:: removing 'NAME'`, so the output shows what was removed, and `rm`
 gets `--` so a name that starts with a dash is not an option.  The refusal
