@@ -51,9 +51,10 @@ problem() {
 }
 
 # run_make <args>: make with none of the caller's make settings, so a
-# parent's -j, -n or jobserver cannot change what the check sees.
+# parent's -j, -n or jobserver cannot change what the check sees, and in the
+# C locale, because the database markers read below are translated otherwise.
 run_make() {
-  env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKELEVEL \
+  env -u MAKEFLAGS -u MFLAGS -u GNUMAKEFLAGS -u MAKELEVEL LC_ALL=C \
     "$MAKE" --file "$MAKEFILE" "$@"
 }
 

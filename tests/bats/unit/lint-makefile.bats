@@ -108,6 +108,17 @@ lint_fails() {
   assert_success
 }
 
+@test 'make runs in the C locale whatever the caller's locale' {
+  # The database markers are translated under other locales.  This make
+  # refuses to run unless run_make set LC_ALL=C.
+  printf '%s\n' '#! /usr/bin/env bash' \
+    '[[ ${LC_ALL-} == C ]] || { echo "LC_ALL=${LC_ALL-}" >&2; exit 3; }' \
+    "exec $(command -v make) \"\$@\"" > fake-make
+  chmod +x fake-make
+  LC_ALL=de_DE.UTF-8 MAKE=./fake-make run "$LINT"
+  assert_success
+}
+
 @test 'MAKEFILE and MAKE choose what is checked and how' {
   mv Makefile other.mk
   MAKEFILE=other.mk MAKE="$(command -v make)" run "$LINT"

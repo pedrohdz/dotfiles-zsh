@@ -6,8 +6,9 @@ disagree, fix the Makefile.  The shell rules in
 the scripts they call.
 
 `lint-makefile` (`scripts/lint-makefile.sh`) enforces what a program can, by
-reading Make's own database (`make -pq`) rather than the text of the file.  It
-checks:
+reading Make's own database (`make -pq`) rather than the text of the file.
+It runs make in the C locale, because the database markers it reads are
+translated otherwise.  It checks:
 
 - the preamble settings, and that `-j` and `-k` are not set (rule 2);
 - that `make help` works, and that `help` is the default goal (rules 2, 15);
