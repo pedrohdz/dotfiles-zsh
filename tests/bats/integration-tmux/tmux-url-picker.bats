@@ -8,6 +8,7 @@
 load ../test_helper
 
 setup() {
+  unset TMUX_URL_LINES
   make_stubs
   stub_fzf
   start_tmux
