@@ -1,7 +1,7 @@
 # Review notes for dotfiles-zsh
 
-Personal zsh, tmux and home-manager dotfiles, deployed with homesick; see
-`README.md`.  These choices are deliberate:
+Personal zsh, tmux and home-manager dotfiles; see `README.md`.  These choices
+are deliberate:
 
 - **Shell style** follows `docs/convention-shell-style.md`.  Some older
   scripts do not comply yet; do not ask for unrelated rewrites in a change
