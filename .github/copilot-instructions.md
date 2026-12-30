@@ -7,6 +7,7 @@ are deliberate:
   unrelated rewrites in a change that doesn't touch them.
   - Shell scripts: `docs/convention-shell-style.md`
   - BATS tests: `docs/convention-bats.md`
+  - Makefiles: `docs/convention-makefile.md`
 - **Bash and zsh are both used.**  Executable scripts in `home/.local/bin`
   are bash unless the shebang says otherwise.  Files under
   `home/.local/etc/zsh/config.d` are sourced by zsh: they have no shebang and

@@ -123,8 +123,13 @@ SSH_BASE_COMMAND=(
 
 ### Errors and logging
 
-- Prefixes: `ERROR - `, `FATAL - `, `WARN - `, `DEBUG - `.  Progress lines
-  start with `+`.
+- Prefixes: `ERROR - `, `FATAL - `, `WARN - `, `DEBUG - `.  Progress and
+  status log messages start with `:: `, never `+`, so they cannot be mistaken
+  for `bash -x` trace output (`+`, and `++` one level down in `$(...)` or a
+  subshell) or for the output of the commands the script runs.  The marker is
+  for log messages.  Leave it off output that has another job: data a caller
+  reads, usage and help text, prompts, the `[OK]` status form below, and
+  output that has to match a tool's format.
 - Helper:
 
 ```bash

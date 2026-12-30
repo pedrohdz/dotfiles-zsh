@@ -16,6 +16,8 @@ Planned work and ideas are tracked in [docs/follow-ups.md](docs/follow-ups.md).
 ## Conventions
 
 - Shell scripts: [docs/convention-shell-style.md](docs/convention-shell-style.md).
+- BATS tests: [docs/convention-bats.md](docs/convention-bats.md).
+- Makefiles: [docs/convention-makefile.md](docs/convention-makefile.md).
 
 
 ## Upgrade/update cheetsheet
