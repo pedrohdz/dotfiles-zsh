@@ -127,10 +127,15 @@ wait_for_pane() {
   fail "timed out waiting for pane text: $1"
 }
 
-# stop_tmux: kills the private server and removes its directory.  Does
-# nothing if start_tmux never ran.
+# stop_tmux: kills every server in the private directory (the default socket
+# and any started with -L) and removes it.  Does nothing if start_tmux never
+# ran.
 stop_tmux() {
+  local _socket
   [[ -n ${TMUX_TEST_DIR:-} ]] || return 0
-  TMUX_TMPDIR="$TMUX_TEST_DIR" tmux kill-server 2> /dev/null || true
+  for _socket in "$TMUX_TEST_DIR"/tmux-*/*; do
+    [[ -S $_socket ]] || continue
+    tmux -S "$_socket" kill-server 2> /dev/null || true
+  done
   rm -rf "$TMUX_TEST_DIR"
 }

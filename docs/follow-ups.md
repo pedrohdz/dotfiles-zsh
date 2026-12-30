@@ -86,17 +86,18 @@ Ideas for streamlining `home/.local/bin/tmux-url-picker`.
 
 ## Loose ends
 
-- [ ] BATS tests under `tests/bats/` for `tmux-url-picker` and
-  `tmux-pane-labels` (the shell is in `shell.nix`; `openwrt-builder` has a
-  `test_helper.bash` to copy from).
+- [x] BATS tests under `tests/bats/` for `tmux-url-picker` and
+  `tmux-pane-labels`: see `tests/bats/README.md`.  Still to do: a
+  `docs/convention-bats.md`, and tests for the hooks in `tmux.conf`.
 - [ ] Run the existing zsh and Python test suites inside `shell.nix`.  Not tried
   yet.
 - [ ] Re-run the pane-label test harness now that the hooks use slot `[100]`.
   It was last run before that change.
 - [ ] Align the two new tmux scripts with
   `docs/convention-shell-style.md` (strict mode, section banners, `_` locals,
-  `main`).  `tmux-pane-labels` needs the most work.  Do this before the BATS
-  tests.
+  `main`).  `tmux-pane-labels` needs the most work.  The BATS tests are in
+  place to catch regressions; `bats -r tests/bats/unit` and
+  `bats -r tests/bats/integration-tmux` must stay green.
 - [ ] Add `prefix u`, `:labels` and `prefix M-r` to
   `home/.local/share/pedrohdz/dotfiles-zsh/cheat-sheet.md`.
 - [ ] Turn on GitHub secret scanning and push protection for this repository
