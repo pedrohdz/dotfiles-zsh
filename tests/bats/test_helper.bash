@@ -1,0 +1,134 @@
+# shellcheck shell=bash
+#
+# Shared setup for tests/bats/*.bats (load it with `load test_helper`).
+
+bats_require_minimum_version 1.5.0
+bats_load_library bats-support
+bats_load_library bats-assert
+bats_load_library bats-file
+
+REPO_DIR="$(builtin cd -- "$(dirname -- "$BATS_TEST_FILENAME")/../.." &> /dev/null && pwd)"
+BIN_DIR="$REPO_DIR/home/.local/bin"
+
+
+#------------------------------------------------------------------------------
+# Fakes
+#------------------------------------------------------------------------------
+# make_stubs: STUBS (first on PATH) and STATE (what the fakes record) inside
+# the test's own temp directory.  The fakes read STATE from the environment.
+make_stubs() {
+  STUBS="$BATS_TEST_TMPDIR/stubs"
+  STATE="$BATS_TEST_TMPDIR/state"
+  mkdir -p "$STUBS" "$STATE"
+  export STATE
+  PATH="$STUBS:$PATH"
+}
+
+# stub_tmux: a tmux that logs every call (arguments joined by spaces) to
+# $STATE/tmux.log.  capture-pane prints $STATE/pane.txt (or fails if
+# FAKE_CAPTURE_FAILS is set), load-buffer saves its input to $STATE/buffer,
+# and everything else does nothing.
+stub_tmux() {
+  cat > "$STUBS/tmux" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$STATE/tmux.log"
+case "$1" in
+  capture-pane)
+    [ -z "${FAKE_CAPTURE_FAILS:-}" ] || exit 1
+    cat "$STATE/pane.txt" ;;
+  load-buffer) cat > "$STATE/buffer" ;;
+esac
+exit 0
+STUB
+  chmod +x "$STUBS/tmux"
+  : > "$STATE/tmux.log"
+}
+
+# stub_fzf: an fzf that records its arguments ($STATE/fzf.args) and input
+# ($STATE/fzf.in).  It exits with FAKE_FZF_STATUS (default 0); on 0 it prints
+# line FAKE_FZF_PICK (default 1) of its input.
+stub_fzf() {
+  cat > "$STUBS/fzf" <<'STUB'
+#!/bin/sh
+echo "$*" > "$STATE/fzf.args"
+cat > "$STATE/fzf.in"
+status=${FAKE_FZF_STATUS:-0}
+[ "$status" -eq 0 ] || exit "$status"
+sed -n "${FAKE_FZF_PICK:-1}p" "$STATE/fzf.in"
+STUB
+  chmod +x "$STUBS/fzf"
+}
+
+# set_pane_text <text>: what the fake tmux's capture-pane returns.
+set_pane_text() {
+  printf '%s\n' "$1" > "$STATE/pane.txt"
+}
+
+# path_without_fzf: a PATH with only the tools the picker and the fake tmux
+# need, and no fzf.
+path_without_fzf() {
+  local _dir="$BATS_TEST_TMPDIR/nofzf"
+  local _tool
+  mkdir -p "$_dir"
+  for _tool in bash cat grep awk tac; do
+    ln -sf "$(command -v "$_tool")" "$_dir/$_tool"
+  done
+  ln -sf "$STUBS/tmux" "$_dir/tmux"
+  echo "$_dir"
+}
+
+# assert_tmux_called <text> / refute_tmux_called <text>: whether the fake
+# tmux's log has a line containing <text> (fixed string).
+assert_tmux_called() {
+  grep -qF -- "$1" "$STATE/tmux.log" \
+    || fail "tmux was not called with: $1
+log:
+$(cat "$STATE/tmux.log")"
+}
+
+refute_tmux_called() {
+  ! grep -qF -- "$1" "$STATE/tmux.log" \
+    || fail "tmux was called with: $1
+log:
+$(cat "$STATE/tmux.log")"
+}
+
+
+#------------------------------------------------------------------------------
+# A real, private tmux server
+#------------------------------------------------------------------------------
+# start_tmux: points every tmux call in the test (and in the scripts it runs)
+# at a server of its own, never the user's.  TMUX is unset so a test run from
+# inside tmux cannot reach the outer server, and the socket directory is
+# short because unix socket paths are limited to about 100 characters.
+# Pair with `teardown() { stop_tmux; }`.
+start_tmux() {
+  unset TMUX
+  TMUX_TEST_DIR="$(mktemp --directory /tmp/bats-tmux.XXXXXX)"
+  export TMUX_TMPDIR="$TMUX_TEST_DIR"
+  [[ -z ${TMUX:-} ]] || fail "TMUX is set: refusing to touch a real server"
+}
+
+# new_session <command>: a detached 200x50 session "t" running <command>,
+# started without the user's tmux.conf.
+new_session() {
+  tmux -f /dev/null new-session -d -x 200 -y 50 -s t "$1"
+}
+
+# wait_for_pane <text>: waits up to five seconds for <text> in session t.
+wait_for_pane() {
+  local _i
+  for _i in $(seq 50); do
+    tmux capture-pane -J -p -t t | grep -qF -- "$1" && return 0
+    sleep 0.1
+  done
+  fail "timed out waiting for pane text: $1"
+}
+
+# stop_tmux: kills the private server and removes its directory.  Does
+# nothing if start_tmux never ran.
+stop_tmux() {
+  [[ -n ${TMUX_TEST_DIR:-} ]] || return 0
+  TMUX_TMPDIR="$TMUX_TEST_DIR" tmux kill-server 2> /dev/null || true
+  rm -rf "$TMUX_TEST_DIR"
+}
