@@ -32,6 +32,9 @@ pkgs.mkShellNoCC {
     # Secret scanning: make lint-gitleaks
     gitleaks
 
+    # nix-instantiate, for make lint-nix.
+    nix
+
     # The scripts rely on the GNU tools home-manager installs (tac, GNU grep
     # and awk, mktemp --directory), so the tests get them on every platform.
     bash
