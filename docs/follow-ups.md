@@ -95,8 +95,9 @@ Ideas for streamlining `home/.local/bin/tmux-url-picker`.
 - [ ] Make `lint-shellcheck` cover the scripts listed in `SHELLCHECK_SKIP` in
   the `Makefile`.  Each fails `shellcheck` today; fix one and delete it from
   the list.
-- [ ] Re-run the pane-label test harness now that the hooks use slot `[100]`.
-  It was last run before that change.
+- [x] Re-run the pane-label test harness now that the hooks use slot `[100]`.
+  Done 2026-12-30: all 18 `integration-tmux` tests pass under
+  `make -j pre-commit-all`.
 - [x] Align the two new tmux scripts with
   `docs/convention-shell-style.md`.  Done; the BATS tests in
   `tests/bats` stay green.
