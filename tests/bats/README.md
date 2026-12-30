@@ -29,19 +29,6 @@ is the same action by another route.  Run `unit/` yourself, write
 
 ## Writing tests
 
-- `test_helper.bash` has the shared setup.  Start a test file with
-  `load ../test_helper`.
-- Everything a test writes goes under `$BATS_TEST_TMPDIR`.
-- `make_stubs`, `stub_tmux` and `stub_fzf` put fakes first on `PATH`.  They
-  log calls to `$STATE` and read their answers from `FAKE_*` variables; see the
-  comments in the helper.
-- Tests that need tmux call `start_tmux` in `setup()` and `stop_tmux` in
-  `teardown()`.  `start_tmux` unsets `TMUX` and points `TMUX_TMPDIR` at a short
-  directory of its own, so no test can reach a real server.  Start sessions
-  with `new_session` (it passes `-f /dev/null`) and wait for output with
-  `wait_for_pane`, never with a fixed `sleep`.
-- Name tests as sentences that say what happens, and drive scripts only
-  through their command line and environment, never by reading their source.
-- A guard that cannot be seen from the outside, such as `display-message -l`
-  keeping a `#(command)` in a URL from running, gets a test that fails when the
-  guard is removed.  Check that it does.
+The rules are in [docs/convention-bats.md](../../docs/convention-bats.md).
+Start a test file with `load ../test_helper`; the helper's comments describe
+the fakes and the private-tmux functions.
