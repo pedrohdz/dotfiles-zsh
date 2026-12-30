@@ -63,7 +63,10 @@ later commits on the `makefile` branch.
     the longest name.  Names are colored when stdout is a terminal and
     `NO_COLOR` is unset or empty; a non-empty `NO_COLOR` or a pipe turns the
     color off.
-16. Start each public recipe with `$(info $(SECTION))`.
+16. Start each public recipe with `$(info $(SECTION))`.  Log messages the
+    Makefile prints about its own work, the banner and progress notes, start
+    with `:: `, never `+`, so they cannot be mistaken for `bash -x` trace
+    output or for the output of the commands it runs.
 17. Support `-j` for `lint` and `test` leaves.  Hooks and CI pass it.  Give
     ordering as prerequisites or `.WAIT`, share no mutable state between
     targets, and never run an interactive target under `-j`.
@@ -405,6 +408,29 @@ Do not use `.NOTPARALLEL`; it turns parallelism off for the whole file.
 check first, then the other `lint-*` leaves.  `pre-commit-slow` is the rest.
 `pre-commit-all` runs both, fast first.  There is no `all` target; a bare
 `make` prints help.
+
+### Messages
+
+`bash -x` prints each command with `+`, and `++` one level down inside `$(...)`
+or a subshell.  A log line that starts with `+` or `++` is therefore
+indistinguishable from trace output exactly when you are reading trace
+output.  The marker for the Makefile's own log lines is `:: `, which no trace
+or `make` line starts with, and it has no shell metacharacters, so it is safe
+unquoted.  Output of the commands a recipe runs has no marker.
+
+```make
+define SECTION
+
+:: ============================================================================
+:: Processing: $@
+:: ============================================================================
+endef
+```
+
+The marker is for log messages only.  Leave it off output with another job:
+`help` output, data a recipe prints for a caller to read, prompts, and output
+that has to match a tool's format.  The same marker and the same exceptions
+apply in scripts; see [convention-shell-style.md](convention-shell-style.md).
 
 ### Includes
 
