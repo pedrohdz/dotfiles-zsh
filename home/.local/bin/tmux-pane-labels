@@ -46,8 +46,12 @@ main() {
       _want=top
     fi
     if [[ $_current != "$_want" ]]; then
-      "${TMUX_CMD[@]}" set-option -w -t "$_id" pane-border-status "$_want"
-      log "set $_id $_want ${_width}x${_height}"
+      # A window can close between list-windows and here, so a failed update
+      # (tmux prints its own error) must not end the pass.
+      if "${TMUX_CMD[@]}" set-option -w -t "$_id" \
+          pane-border-status "$_want"; then
+        log "set $_id $_want ${_width}x${_height}"
+      fi
     fi
   done < <(list_windows)
 }

@@ -29,7 +29,8 @@ make_stubs() {
 # stub_tmux: a tmux that logs every call (arguments joined by spaces) to
 # $STATE/tmux.log.  capture-pane prints $STATE/pane.txt (or fails if
 # FAKE_CAPTURE_FAILS is set), load-buffer saves its input to $STATE/buffer,
-# and everything else does nothing.
+# list-windows prints $STATE/windows.txt, set-option fails for any window id
+# listed in FAKE_SET_FAILS, and everything else does nothing.
 stub_tmux() {
   cat > "$STUBS/tmux" <<'STUB'
 #!/bin/sh
@@ -39,6 +40,9 @@ case "$1" in
     [ -z "${FAKE_CAPTURE_FAILS:-}" ] || exit 1
     cat "$STATE/pane.txt" ;;
   load-buffer) cat > "$STATE/buffer" ;;
+  list-windows) cat "$STATE/windows.txt" ;;
+  set-option)
+    case " ${FAKE_SET_FAILS:-} " in *" $4 "*) exit 1 ;; esac ;;
 esac
 exit 0
 STUB
@@ -64,6 +68,12 @@ STUB
 # set_pane_text <text>: what the fake tmux's capture-pane returns.
 set_pane_text() {
   printf '%s\n' "$1" > "$STATE/pane.txt"
+}
+
+# set_windows <line>...: what the fake tmux's list-windows returns, one
+# window per argument: "<id> <panes> <width> <height> <pane-border-status>".
+set_windows() {
+  printf '%s\n' "$@" > "$STATE/windows.txt"
 }
 
 # path_without_fzf: a PATH with only the tools the picker and the fake tmux
