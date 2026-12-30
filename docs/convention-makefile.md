@@ -76,6 +76,27 @@ later commits on the `makefile` branch.
     (hooks, CI, docs, other Makefiles) in the same change.  Keep an alias
     only when an outside system refers to the old name, with a comment
     giving the reason.
+21. Generated files go in directories named by variables, never by a literal
+    path in a recipe: `BUILD_DIR ?= build` (cheap to regenerate),
+    `CACHE_DIR ?= .cache` (costly to regenerate) and, for a repo with
+    deliverables, `DIST_DIR ?= dist` (may not be regenerable).  They are
+    siblings, none inside another, and each is in `.gitignore` with a comment
+    saying why.
+22. Create a directory a target needs with an order-only prerequisite
+    (`| $(BUILD_DIR)/x`), not `mkdir -p` in every recipe.
+23. `clean` removes `BUILD_DIR` and nothing else.  `clean-cache` removes
+    `CACHE_DIR` and `clean-dist` removes `DIST_DIR`.  A tool directory that
+    cannot be relocated, such as `.venv`, gets a `clean-<tool>` leaf.
+    `clean-all` runs `clean`, `clean-cache` and every `clean-<tool>` leaf.
+    Nothing but `make clean-dist`, typed by name, removes `DIST_DIR`.  There
+    is no `distclean`.
+24. A clean recipe removes named directories only: one of the variables in
+    rule 21 or a literal tool directory.  It refuses an empty name, an
+    absolute path, `.` and any `..`, never uses `git clean -x`, and does not
+    silence the command, so make prints what it removes.
+25. Relocate a tool's cache into `CACHE_DIR` with an exported variable where
+    the tool supports one.  Ignore in git whatever a tool can still create
+    in the tree.
 
 
 ## Details
@@ -144,7 +165,7 @@ and nothing parses them.
 | `fix`        | Writes changes that resolve what `lint` reports.     |
 | `test`       | Runs tests.                                          |
 | `build`      | Produces artifacts into `BUILD_DIR`.                 |
-| `clean`      | Removes what `build` produced.                       |
+| `clean`      | Removes generated files (see Generated files).       |
 | `docs`       | Generates documentation.                             |
 | `setup`      | Installs or bootstraps tools and dependencies.       |
 | `pre-commit` | A gate that composes other targets.                  |
@@ -239,6 +260,110 @@ is a GNU awk extension.
 In a terminal `-t 1` is true even with `--output-sync` set, because serial
 runs are not captured.  Under `-j` or in a pipe it is false, so color turns
 itself off.
+
+### Generated files and cleaning
+
+Three directories, each with one meaning:
+
+| Variable    | Default  | Regenerable?    | `clean` | `clean-cache` | `clean-dist` |
+|-------------|----------|-----------------|---------|---------------|--------------|
+| `BUILD_DIR` | `build`  | Yes, cheaply    | Removes |               |              |
+| `CACHE_DIR` | `.cache` | Yes, at a cost  |         | Removes       |              |
+| `DIST_DIR`  | `dist`   | Not necessarily |         |               | Removes      |
+
+`BUILD_DIR` is scratch and always safe to delete.  `CACHE_DIR` holds what is
+slow or networked to rebuild, such as downloads, so it is a sibling: deleting
+`build/` to fix a stale build does not cost a re-download, and `clean` needs
+no exception.  `DIST_DIR` holds what the repo hands to someone, such as a
+release image, which may take a hardware key or a signing step to rebuild.
+Only repos with deliverables have one.  All three can be overridden (`?=`), so
+a user can point `CACHE_DIR` at a directory shared by several worktrees.
+
+`clean-all` is everything regenerable.  It does not include `clean-dist`, so
+`make clean-all` can never delete a release.  Deleting `dist/` is a deliberate
+act, typed by name.  The repo has no `distclean`: in GNU it means "undo
+configure", but beside `DIST_DIR` it reads as "clean `dist/`", which is the
+one thing `clean-all` must not do.
+
+```make
+BUILD_DIR ?= build
+CACHE_DIR ?= .cache
+DIST_DIR  ?= dist
+
+# safe_rm DIR: remove one named directory.  Refuses an empty name, an
+# absolute path, '.', and anything containing '..'.
+safe_rm = $(if $(and $(strip $(1)),\
+                     $(filter-out /% .,$(strip $(1))),\
+                     $(if $(findstring ..,$(1)),,x)),\
+            rm -rf -- '$(strip $(1))',\
+            $(error Refusing to remove '$(1)'))
+
+## clean: Remove $(BUILD_DIR)/
+.PHONY: clean
+clean:
+	$(info $(SECTION))
+	$(call safe_rm,$(BUILD_DIR))
+
+## clean-cache: Remove $(CACHE_DIR)/ (downloads and tool caches)
+.PHONY: clean-cache
+clean-cache:
+	$(info $(SECTION))
+	$(call safe_rm,$(CACHE_DIR))
+
+## clean-dist: Remove $(DIST_DIR)/ (deliverables; never part of clean-all)
+.PHONY: clean-dist
+clean-dist:
+	$(info $(SECTION))
+	$(call safe_rm,$(DIST_DIR))
+
+## clean-venv: Remove .venv/
+.PHONY: clean-venv
+clean-venv:
+	$(info $(SECTION))
+	$(call safe_rm,.venv)
+
+## clean-all: Run clean, clean-cache and every clean-<tool> (not clean-dist)
+.PHONY: clean-all
+clean-all: clean clean-cache clean-venv
+```
+
+The `$(error)` is in the recipe, so Make raises it only when that target
+runs: a typo'd or empty variable stops `clean` and leaves `help` working.  The
+command is not silenced with `@`, so the output shows what was removed.  A
+recipe never uses `git clean -x`.  It deletes every ignored file, and ignored
+files are where decrypted secrets and local configuration live.
+
+Directories a target needs are made with an order-only prerequisite, which
+runs `mkdir` once and ignores the directory's timestamp:
+
+```make
+$(BUILD_DIR)/render:
+	mkdir -p '$@'
+
+$(BUILD_DIR)/render/out.yaml: src.yaml | $(BUILD_DIR)/render
+	render '$<' > '$@'
+```
+
+A real output file is not `.PHONY`; that is what lets Make skip it when it is
+current.
+
+Where a tool lets you choose its cache location, set it once with an exported
+variable, so `.cache/` holds it and `clean-cache` removes it:
+
+```make
+export PYTHONPYCACHEPREFIX := $(CACHE_DIR)/pycache
+export MYPY_CACHE_DIR      := $(CACHE_DIR)/mypy
+export RUFF_CACHE_DIR      := $(CACHE_DIR)/ruff
+export PIP_CACHE_DIR       := $(CACHE_DIR)/pip
+export COVERAGE_FILE       := $(CACHE_DIR)/coverage
+export PYTEST_ADDOPTS      += -o cache_dir=$(CACHE_DIR)/pytest
+```
+
+Check each variable name against the tool when a repo adopts it.  The
+exports only apply to tools that make starts.  A tool run by hand or by an
+editor ignores them and writes into the tree, so anything a tool can create
+there stays in `.gitignore` too.  Directories that cannot move (`.venv`,
+`node_modules`) get a `clean-<tool>` leaf and are recreated by `setup`.
 
 ### Scripts and recipes
 
