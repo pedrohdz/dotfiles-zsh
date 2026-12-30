@@ -33,26 +33,24 @@ EXIT_CANCELLED=3
 
 
 #------------------------------------------------------------------------------
-# Core functions
+# Functions
 #------------------------------------------------------------------------------
-main()
-{
+main() {
   case ${1:-} in
     --extract) extract_urls ;;
-    '' | -*) die "usage: tmux-url-picker PANE_ID | --extract" ;;
+    '' | -*) fatal "usage: tmux-url-picker PANE_ID | --extract" ;;
     *) pick_url "$1" ;;
   esac
 }
 
-pick_url()
-{
+pick_url() {
   local _pane=$1
   local _text _urls _url
 
   [[ $SCROLLBACK_LINES =~ ^[0-9]+$ ]] \
-    || die "TMUX_URL_LINES must be a number, got: $SCROLLBACK_LINES"
+    || fatal "TMUX_URL_LINES must be a number, got: $SCROLLBACK_LINES"
 
-  _text=$(capture_pane "$_pane") || die "Unable to read pane $_pane"
+  _text=$(capture_pane "$_pane") || fatal "Unable to read pane $_pane"
   _urls=$(extract_urls <<< "$_text")
   if [[ -z $_urls ]]; then
     notify "No URLs found in this pane"
@@ -64,7 +62,7 @@ pick_url()
   case $_status in
     0) ;;
     "$EXIT_CANCELLED") return 0 ;;
-    *) die "Unable to choose a URL (exit $_status); is fzf installed?" ;;
+    *) fatal "Unable to choose a URL (exit $_status); is fzf installed?" ;;
   esac
   [[ -n $_url ]] || return 0
 
@@ -72,8 +70,7 @@ pick_url()
 }
 
 # Pane text with wrapped lines joined (-J) and scrollback included.
-capture_pane()
-{
+capture_pane() {
   tmux capture-pane -J -p -S "-$SCROLLBACK_LINES" -t "$1"
 }
 
@@ -81,14 +78,14 @@ capture_pane()
 # duplicates.  Trailing sentence punctuation is dropped, and so is a closing
 # bracket with no opener inside the URL, so Wikipedia-style ".../Foo_(bar)"
 # survives but "(see https://example.com)." does not pick up ")." .
-extract_urls()
-{
+extract_urls() {
   { grep -oE "$URL_REGEX" || true; } \
     | awk '
         function count(s, re,   n) { n = gsub(re, "&", s); return n }
         {
           u = $0
-          while (u ~ /[.,;:!?}>]$/ || (u ~ /\)$/ && count(u, "\\(") < count(u, "\\)")))
+          while (u ~ /[.,;:!?}>]$/ ||
+                 (u ~ /\)$/ && count(u, "\\(") < count(u, "\\)")))
             sub(/.$/, "", u)
           if (u != "") print u
         }' \
@@ -99,8 +96,7 @@ extract_urls()
 # One candidate is used as is; several go through fzf.  Prints the choice.
 # Returns EXIT_CANCELLED if the user backed out (fzf exits 130 on Esc/Ctrl-C
 # and 1 when nothing matched), and fzf's own status for any real failure.
-choose_url()
-{
+choose_url() {
   local _urls=$1
   local _status=0
 
@@ -110,7 +106,7 @@ choose_url()
   fi
 
   if ! command -v fzf > /dev/null; then
-    printf 'tmux-url-picker: fzf not found\n' >&2
+    echo "ERROR - tmux-url-picker: fzf not found" >&2
     return 127
   fi
 
@@ -125,35 +121,33 @@ choose_url()
   esac
 }
 
-# Into tmux's paste buffer and, with -w, the outer terminal's clipboard (OSC 52).
-copy_url()
-{
+# Into tmux's paste buffer and, with -w, the outer terminal's clipboard
+# (OSC 52).
+copy_url() {
   printf '%s' "$1" | tmux load-buffer -w -
   notify "Copied: ${1:0:100}"
 }
 
 
 #------------------------------------------------------------------------------
-# Helpers
+# Helper functions
 #------------------------------------------------------------------------------
 # The picker runs in a popup that closes as soon as it exits, so messages go
 # to the tmux status line.  They can contain text from the pane (a URL), so
 # display-message gets -l: without it tmux expands formats in the text, and a
 # URL containing #(command) would run that command.
-notify()
-{
+notify() {
   tmux display-message -l "$1"
 }
 
-die()
-{
-  printf 'tmux-url-picker: %s\n' "$1" >&2
+fatal() {
+  echo "FATAL - tmux-url-picker: $1" >&2
   tmux display-message -l "tmux-url-picker: $1" 2> /dev/null || true
   exit 1
 }
 
 
 #------------------------------------------------------------------------------
-# Run!
+# Main
 #------------------------------------------------------------------------------
 main "$@"
