@@ -463,3 +463,31 @@ git grep -n -e 'old-name'
 Check the git hooks, the CI workflows, the docs and any other Makefile that
 runs `$(MAKE) old-name`.  Keep an alias only when something outside the repo
 refers to the name, and put the reason in a comment next to it.
+
+
+## References
+
+Take the GNU documents into account when writing a Makefile.  Where this file
+says something different, this file wins.
+
+- [GNU Make manual](https://www.gnu.org/software/make/manual/make.html): the
+  reference for the preamble, `.PHONY`, static pattern rules, `.WAIT` and
+  `--output-sync`.
+- [GNU Coding Standards, Makefile Conventions](https://www.gnu.org/prep/standards/html_node/Makefile-Conventions.html)
+  and its
+  [Standard Targets](https://www.gnu.org/prep/standards/html_node/Standard-Targets.html).
+- [NO_COLOR](https://no-color.org/): the convention rule 15 follows.
+
+The GNU standards are written for software that is configured, built and
+installed.  These repos mostly run lint, test and cleanup tasks, so they
+differ on purpose:
+
+- The tests target is `test`, not `check` (rule 9).
+- There is no `distclean`.  In GNU it means "undo configure"; beside
+  `DIST_DIR` it would read as "clean `dist/`" (rule 23).
+- `install`, `uninstall`, `dist`, `TAGS` and the install variables
+  (`prefix`, `DESTDIR`) are not defined.  Define them only in a repo that
+  installs files, and follow GNU's meaning of each.
+- Recipes run in bash with strict options, where GNU says to use `/bin/sh`
+  and avoid bashisms (rule 2).  The repo's nix-shell makes bash a given.
+- The default goal is `help`, not the first target or `all` (rule 2).
