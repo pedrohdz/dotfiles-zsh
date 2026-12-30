@@ -54,8 +54,9 @@ pkgs.mkShellNoCC {
   ];
 
   # Exports DOTFILES_ZSH_SHELL, which the Makefile checks, and registers the
-  # git pre-commit hook.
+  # git pre-commit hook.  The script is found from this file, so it does not
+  # matter where nix-shell was started.
   shellHook = ''
-    source "$(git rev-parse --show-toplevel)/scripts/shell-env.sh" || exit 1
+    source '${toString ./.}/scripts/shell-env.sh' || exit 1
   '';
 }

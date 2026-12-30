@@ -30,6 +30,16 @@ _shell_env_set_id() {
   echo "$DOTFILES_ZSH_SHELL" > "$1/.nix-shell-id"
 }
 
+# _shell_env_git_at_least <major.minor>: true when git is at least that.
+_shell_env_git_at_least() {
+  local _have
+
+  _have=$(git --version 2> /dev/null \
+    | sed -E -n 's/^git version ([0-9]+\.[0-9]+).*/\1/p')
+  [[ -n "$_have" ]] \
+    && [[ "$(printf '%s\n%s\n' "$1" "$_have" | sort -V | head -n 1)" == "$1" ]]
+}
+
 # _shell_env_git_hook <root>: registers `make -j pre-commit-fast` as a
 # repo-local, config-based git hook (git >= 2.54).  It coexists with any
 # other hooks and does not need core.hooksPath.  A config that cannot be
@@ -38,6 +48,12 @@ _shell_env_git_hook() {
   local _name='hook.pre-commit-fast'
   local _event='pre-commit'
   local _command='make -j pre-commit-fast'
+
+  # An older git writes the keys and never runs the hook.
+  if ! _shell_env_git_at_least 2.54; then
+    _shell_env_log WARN 'git is older than 2.54; pre-commit hook not installed'
+    return 0
+  fi
 
   if [[ "$(git -C "$1" config --local --get "$_name.event" 2> /dev/null)" == "$_event" ]] \
     && [[ "$(git -C "$1" config --local --get "$_name.command" 2> /dev/null)" == "$_command" ]]; then
@@ -56,8 +72,12 @@ _shell_env_git_hook() {
 #------------------------------------------------------------------------------
 # Main
 #------------------------------------------------------------------------------
-_shell_env_root=$(git rev-parse --show-toplevel 2> /dev/null) || {
-  _shell_env_log ERROR 'not inside the dotfiles-zsh git checkout'
+# The checkout this script is in, wherever the shell was started from.
+_shell_env_root=$(
+  builtin cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." &> /dev/null \
+    && git rev-parse --show-toplevel 2> /dev/null
+) || {
+  _shell_env_log ERROR 'scripts/ is not inside a git checkout'
   return 1
 }
 
@@ -65,6 +85,7 @@ _shell_env_set_id "$_shell_env_root"
 _shell_env_git_hook "$_shell_env_root"
 
 unset _shell_env_root
-unset -f _shell_env_log _shell_env_set_id _shell_env_git_hook
+unset -f _shell_env_log _shell_env_set_id _shell_env_git_at_least \
+  _shell_env_git_hook
 
 # vim: filetype=bash
