@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 #
 # Shared setup for the tests under tests/bats (load it with
-# `load ../test_helper`).  stubbed/ runs against fakes and starts no tmux;
-# real-tmux/ starts a private tmux server.
+# `load ../test_helper`).  unit/ runs against fakes and starts no tmux;
+# integration-tmux/ starts a private tmux server.
 
 bats_require_minimum_version 1.5.0
 bats_load_library bats-support

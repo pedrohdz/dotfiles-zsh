@@ -3,7 +3,7 @@
 # home/.local/bin/tmux-url-picker against a real tmux server.  The server is
 # private to each test (see start_tmux in test_helper.bash), so the user's own
 # tmux is never touched.  Only the parts that depend on tmux itself are here;
-# the rest is in stubbed/tmux-url-picker.bats.
+# the rest is in unit/tmux-url-picker.bats.
 
 load ../test_helper
 
