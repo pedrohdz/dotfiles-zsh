@@ -94,9 +94,10 @@ later commits on the `makefile` branch.
     Nothing but `make clean-dist`, typed by name, removes `DIST_DIR`.  There
     is no `distclean`.
 24. A clean recipe removes named directories only: one of the variables in
-    rule 21 or a literal tool directory.  It refuses an empty name, an
-    absolute path, `.` and any `..`, never uses `git clean -x`, and does not
-    silence the command, so make prints what it removes.
+    rule 21 or a literal tool directory.  It refuses an empty name, more than
+    one word, an absolute path, `.` and any `..`, quotes the name with
+    apostrophes escaped, never uses `git clean -x`, and does not silence the
+    command, so make prints what it removes.
 25. Relocate a tool's cache into `CACHE_DIR` with an exported variable where
     the tool supports one.  Ignore in git whatever a tool can still create
     in the tree.
@@ -293,12 +294,16 @@ BUILD_DIR ?= build
 CACHE_DIR ?= .cache
 DIST_DIR  ?= dist
 
-# safe_rm DIR: remove one named directory.  Refuses an empty name, an
-# absolute path, '.', and anything containing '..'.
+# sq STR: STR as one single-quoted shell word, apostrophes escaped.
+sq = '$(subst ','\'',$(1))'
+
+# safe_rm DIR: remove one named directory.  Refuses an empty name, more than
+# one word, an absolute path, '.', and anything containing '..'.
 safe_rm = $(if $(and $(strip $(1)),\
+                     $(if $(word 2,$(1)),,x),\
                      $(filter-out /% .,$(strip $(1))),\
                      $(if $(findstring ..,$(1)),,x)),\
-            rm -rf -- '$(strip $(1))',\
+            rm -rf -- $(call sq,$(strip $(1))),\
             $(error Refusing to remove '$(1)'))
 
 ## clean: Remove $(BUILD_DIR)/
@@ -331,7 +336,12 @@ clean-all: clean clean-cache clean-venv
 ```
 
 The `$(error)` is in the recipe, so Make raises it only when that target
-runs: a typo'd or empty variable stops `clean` and leaves `help` working.  The
+runs: a typo'd or empty variable stops `clean` and leaves `help` working.
+The guard checks the value as a whole: a value of several words, such as
+`/tmp/x cache`, is refused even though one word of it is fine, and `sq` turns
+an apostrophe into `'\''`, so a name like `a';cmd;#` is one directory name and
+never reaches the shell as code.  Paths contain no whitespace (rule 8), so the
+one-word check costs nothing real.  The
 command is not silenced with `@`, so the output shows what was removed.  A
 recipe never uses `git clean -x`.  It deletes every ignored file, and ignored
 files are where decrypted secrets and local configuration live.
