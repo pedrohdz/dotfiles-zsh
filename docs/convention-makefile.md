@@ -25,7 +25,7 @@ The rest is left to review: the section layout (3), the Validate block (4),
 recipe length (5, 6), variable naming and assignment (7, 8), the meaning of
 the reserved first tokens and leaf versus umbrella naming (9, 10), the color
 rules (15), the banner (16), `-j` safety and the gates (17, 18), and
-everything from rule 19 on.
+everything from rule 19 on, rule 26 included.
 
 ## Rules
 
@@ -121,6 +121,11 @@ everything from rule 19 on.
 25. Relocate a tool's cache into `CACHE_DIR` with an exported variable where
     the tool supports one.  Ignore in git whatever a tool can still create
     in the tree.
+26. A rule with more than one prerequisite lists one per line, the first on
+    the line after the colon, each line but the last ending in ` \`.  Sort
+    the prerequisites within a group.  `.WAIT` splits the list into groups
+    and keeps its place: order across it matters, so nothing is sorted
+    across it.
 
 
 ## Details
@@ -322,7 +327,10 @@ clean-venv:
 
 ## clean-all: Run clean, clean-cache and every clean-<tool> (not clean-dist)
 .PHONY: clean-all
-clean-all: clean clean-cache clean-venv
+clean-all: \
+    clean \
+    clean-cache \
+    clean-venv
 ```
 
 The target-specific `export` hands the value to the script as an environment
@@ -403,7 +411,10 @@ targets (`setup`, anything that prompts or changes shared state).  Declare
 ordering with prerequisites, or with `.WAIT` between groups:
 
 ```make
-pre-commit-all: pre-commit-fast .WAIT pre-commit-slow
+pre-commit-all: \
+    pre-commit-fast \
+    .WAIT \
+    pre-commit-slow
 ```
 
 Do not use `.NOTPARALLEL`; it turns parallelism off for the whole file.
@@ -419,7 +430,12 @@ Prerequisites alone do not order a `-j` run, so the secrets check gets a
 `.WAIT` after it:
 
 ```make
-lint: lint-gitleaks .WAIT lint-makefile lint-nix lint-shellcheck
+lint: \
+    lint-gitleaks \
+    .WAIT \
+    lint-makefile \
+    lint-nix \
+    lint-shellcheck
 ```
 
 ### Messages
