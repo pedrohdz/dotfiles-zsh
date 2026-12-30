@@ -112,7 +112,8 @@ pre-commit: pre-commit-all
 # lint-gitleaks goes first, and .WAIT keeps the rest back under -j.
 ## lint: Run every lint-* check
 .PHONY: lint
-lint: lint-gitleaks .WAIT lint-makefile lint-nix lint-shellcheck
+lint: lint-gitleaks .WAIT lint-actionlint lint-makefile lint-nix \
+      lint-shellcheck lint-zizmor
 
 ## lint-gitleaks: Scan the staged changes, then the history, for secrets
 ##  Listed first in lint: a leaked secret matters more than a style problem.
@@ -133,6 +134,12 @@ gitleaks-unredacted:
 	$(GITLEAKS_CMD) --staged .
 	$(GITLEAKS_CMD) $${GITLEAKS_LOG_OPTS:+--log-opts="$$GITLEAKS_LOG_OPTS"} .
 
+## lint-actionlint: Lint the GitHub Actions workflows
+.PHONY: lint-actionlint
+lint-actionlint:
+	$(info $(SECTION))
+	actionlint
+
 ## lint-makefile: Check the Makefile against docs/convention-makefile.md
 .PHONY: lint-makefile
 lint-makefile:
@@ -150,6 +157,13 @@ lint-nix:
 lint-shellcheck:
 	$(info $(SECTION))
 	shellcheck --external-sources $(SHELL_SCRIPTS)
+
+## lint-zizmor: Audit the GitHub Actions workflows for security problems
+##  Offline: the online audits need a GitHub token.
+.PHONY: lint-zizmor
+lint-zizmor:
+	$(info $(SECTION))
+	zizmor --offline .github
 
 
 #------------------------------------------------------------------------------

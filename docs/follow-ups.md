@@ -29,17 +29,14 @@ Pedro's list, in no particular order.
   two commands to something comfortable in `copy-mode-vi`.  The same marks give
   WezTerm its `ScrollToPrompt` and are the base for the next item, so do this
   first.
-- [ ] **Set up GitHub Actions.**  No workflows exist yet.  Plan:
-  - one workflow that enters `shell.nix` (nix install action, pinned by digest,
-    as in `openwrt-builder`) and runs `bats tests/bats`, the zsh tests under
-    `tests/zsh`, the Python tests under `tests/python`, `shellcheck` over the
-    scripts in `home/.local/bin`, and `actionlint` and `zizmor` over the
-    workflows;
-  - a job that builds the home-manager configuration for the
-    `github-action-runner` host already defined in
-    `home/.config/home-manager/flake.nix`;
-  - a `dependabot.yml` for the `github-actions` ecosystem so the pinned action
-    digests get bumped.
+- [x] **Set up GitHub Actions.**  Done: `.github/workflows/ci.yaml` runs
+  `make -j pre-commit-all` in the nix-shell, `lint-actionlint` and
+  `lint-zizmor` check the workflows, and `.github/dependabot.yml` bumps the
+  pinned action digests.  Left: no Nix cache yet (add one if runs are slow).
+- [ ] **Build the home-manager configuration in CI.**  A separate job for the
+  `github-action-runner` host already defined in
+  `home/.config/home-manager/flake.nix`.  Decide first whether to build or
+  only evaluate, and whether it needs a cache.
 - [ ] **Copy from tmux with a tighter prompt.**  Two variants, bound to
   different keys:
   - *General* (Slack, tickets, email): copy a command and its output with the
