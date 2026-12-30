@@ -8,6 +8,11 @@ are deliberate:
   - Shell scripts: `docs/convention-shell-style.md`
   - BATS tests: `docs/convention-bats.md`
   - Makefiles: `docs/convention-makefile.md`
+- **The Makefile skips some scripts on purpose.**  `SHELLCHECK_SKIP` lists
+  older scripts that fail `shellcheck`; `docs/follow-ups.md` tracks them.
+  `SHELL_SCRIPTS` is a lazy `=` so `make help` does not run `git grep`.
+  `test-bats` includes `integration-tmux`, which needs a tmux server: CI has
+  one, agent sessions must not start it.
 - **Bash and zsh are both used.**  Executable scripts in `home/.local/bin`
   are bash unless the shebang says otherwise.  Files under
   `home/.local/etc/zsh/config.d` are sourced by zsh: they have no shebang and

@@ -13,6 +13,21 @@ This project is a combination of my old dotfiles:
 Planned work and ideas are tracked in [docs/follow-ups.md](docs/follow-ups.md).
 
 
+## Make
+
+`make help` lists the targets.  Run them inside `nix-shell`, which provides
+the tools and refuses `make` anywhere else (the Makefile checks the shell it
+was entered from).
+
+- `make -j pre-commit-fast`: every lint, starting with `gitleaks` over the
+  staged changes and the history.  `nix-shell` registers it as the git
+  `pre-commit` hook.
+- `make -j pre-commit-slow`: every test.
+- `make -j pre-commit-all`: fast, then slow.
+- `make tests/bats/unit@test-bats`: one BATS suite.  `test-bats` also runs
+  `integration-tmux`, which starts a tmux server.
+
+
 ## Conventions
 
 - Shell scripts: [docs/convention-shell-style.md](docs/convention-shell-style.md).

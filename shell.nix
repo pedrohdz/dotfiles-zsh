@@ -1,5 +1,5 @@
-# Test and lint tools for this repo: `nix-shell`, or in CI
-# `nix-shell --run 'bats tests/bats'`.
+# Test and lint tools for this repo: `nix-shell`, then `make help`.  In CI,
+# `nix-shell --run 'make -j pre-commit-all'`.
 #
 # nixpkgs is not pinned here.  It is read from the home-manager flake's
 # flake.lock, so the tests run against the same nixpkgs as the machines the
@@ -29,6 +29,9 @@ pkgs.mkShellNoCC {
     shellcheck
     zsh
 
+    # Secret scanning: make lint-gitleaks
+    gitleaks
+
     # The scripts rely on the GNU tools home-manager installs (tac, GNU grep
     # and awk, mktemp --directory), so the tests get them on every platform.
     bash
@@ -37,6 +40,7 @@ pkgs.mkShellNoCC {
     findutils
     gawk
     git
+    gnumake
     gnugrep
     gnused
     jq
@@ -48,4 +52,10 @@ pkgs.mkShellNoCC {
     # tests/python (unittest).  tm-exclusions needs PyYAML.
     (python3.withPackages (ps: [ ps.pyyaml ]))
   ];
+
+  # Exports DOTFILES_ZSH_SHELL, which the Makefile checks, and registers the
+  # git pre-commit hook.
+  shellHook = ''
+    source "$(git rev-parse --show-toplevel)/scripts/shell-env.sh" || exit 1
+  '';
 }

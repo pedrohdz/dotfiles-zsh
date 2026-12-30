@@ -89,8 +89,17 @@ Ideas for streamlining `home/.local/bin/tmux-url-picker`.
 - [x] BATS tests under `tests/bats/` for `tmux-url-picker` and
   `tmux-pane-labels`: see `tests/bats/README.md`.  Still to do: a
   `docs/convention-bats.md`, and tests for the hooks in `tmux.conf`.
-- [ ] Run the existing zsh and Python test suites inside `shell.nix`.  Not tried
-  yet.
+- [x] Run the existing zsh and Python test suites inside `shell.nix`.  Python
+  passes.  The zsh tests pass except `tests/zsh/test-dirring.zsh`: see the
+  next item.
+- [ ] `tests/zsh/test-dirring.zsh` fails inside `nix-shell`.  It hard-codes the
+  width of the `---` line under `Path` for a `$TMPDIR` of `/tmp`, and
+  `nix-shell` sets a longer one.  Derive the width from the path, or fix
+  `TMPDIR` in the test.  Until then `make test-zsh`, and so `pre-commit-slow`,
+  fails.
+- [ ] Make `lint-shellcheck` cover the scripts listed in `SHELLCHECK_SKIP` in
+  the `Makefile`.  Each fails `shellcheck` today; fix one and delete it from
+  the list.
 - [ ] Re-run the pane-label test harness now that the hooks use slot `[100]`.
   It was last run before that change.
 - [x] Align the two new tmux scripts with

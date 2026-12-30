@@ -10,6 +10,7 @@ bats_load_library bats-assert
 bats_load_library bats-file
 
 REPO_DIR="$(builtin cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." &> /dev/null && pwd)"
+# shellcheck disable=SC2034  # Used by the .bats files that load this helper.
 BIN_DIR="$REPO_DIR/home/.local/bin"
 
 
