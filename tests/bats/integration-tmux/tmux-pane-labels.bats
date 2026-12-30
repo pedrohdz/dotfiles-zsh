@@ -110,6 +110,17 @@ set_count() {
 }
 
 
+@test 'a LABELS_MIN_SUM that is not a number is refused before anything changes' {
+  new_session 'sleep 30'
+  split t:0
+
+  LABELS_MIN_SUM=lots run --separate-stderr "$LABELS"
+  assert_failure 1
+  [[ $stderr == *'LABELS_MIN_SUM must be a number'* ]]
+  assert_equal "$(border t:0)" off
+}
+
+
 #------------------------------------------------------------------------------
 # Changing only what must change
 #------------------------------------------------------------------------------

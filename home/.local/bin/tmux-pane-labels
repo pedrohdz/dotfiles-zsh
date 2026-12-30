@@ -1,24 +1,79 @@
-#!/usr/bin/env bash
-# Show pane-border labels (pane-border-status) only on windows that have more
-# than one pane and whose width+height is above a threshold. Re-evaluates every
-# window in every session, and only touches windows whose state must change.
-#
-#   LABELS_MIN_SUM   threshold on window_width + window_height (default 242)
-#   LABELS_SOCKET    tmux -L socket name (tests only; inside tmux $TMUX is used)
-#   LABELS_LOG       if set, append one "run" line per call and one "set" line
-#                    per change (tests only)
-set -u
-min_sum="${LABELS_MIN_SUM:-242}"
-tmux_cmd=(tmux)
-[ -n "${LABELS_SOCKET:-}" ] && tmux_cmd=(tmux -L "$LABELS_SOCKET")
-[ -z "${LABELS_LOG:-}" ] || echo "run $(date +%s.%N)" >> "$LABELS_LOG"
+#! /usr/bin/env bash
 
-while read -r id panes w h cur; do
-  want=off
-  if [ "$panes" -gt 1 ] && [ $((w + h)) -gt "$min_sum" ]; then want=top; fi
-  if [ "$cur" != "$want" ]; then
-    "${tmux_cmd[@]}" set-option -w -t "$id" pane-border-status "$want"
-    [ -z "${LABELS_LOG:-}" ] || echo "set $id $want ${w}x${h}" >> "$LABELS_LOG"
-  fi
-done < <("${tmux_cmd[@]}" list-windows -a \
-  -F '#{window_id} #{window_panes} #{window_width} #{window_height} #{pane-border-status}')
+set -o errexit
+set -o pipefail
+set -o nounset
+
+# ---------------------------------------------------------------------------
+# Show pane-border labels (pane-border-status) only on windows that have more
+# than one pane and whose width + height is above a threshold.  Re-evaluates
+# every window in every session, and only touches windows whose state must
+# change.  Run from tmux hooks, and by hand with `:labels`.
+#
+# Environment:
+#   LABELS_MIN_SUM  threshold on window_width + window_height (default 242)
+#   LABELS_SOCKET   tmux -L socket name (tests only; inside tmux $TMUX is used)
+#   LABELS_LOG      if set, append one "run" line per call and one "set" line
+#                   per change (tests only)
+# ---------------------------------------------------------------------------
+
+LABELS_MIN_SUM=${LABELS_MIN_SUM:-242}
+LABELS_SOCKET=${LABELS_SOCKET:-}
+LABELS_LOG=${LABELS_LOG:-}
+
+TMUX_CMD=(tmux)
+if [[ -n $LABELS_SOCKET ]]; then
+  TMUX_CMD=(tmux -L "$LABELS_SOCKET")
+fi
+
+
+#------------------------------------------------------------------------------
+# Functions
+#------------------------------------------------------------------------------
+main() {
+  local _id _panes _width _height _current _want
+
+  [[ $LABELS_MIN_SUM =~ ^[0-9]+$ ]] \
+    || fatal "LABELS_MIN_SUM must be a number, got: $LABELS_MIN_SUM"
+
+  log "run $(date +%s.%N)"
+
+  while read -r _id _panes _width _height _current; do
+    _want=off
+    if [[ $_panes -gt 1 && $((_width + _height)) -gt $LABELS_MIN_SUM ]]; then
+      _want=top
+    fi
+    if [[ $_current != "$_want" ]]; then
+      "${TMUX_CMD[@]}" set-option -w -t "$_id" pane-border-status "$_want"
+      log "set $_id $_want ${_width}x${_height}"
+    fi
+  done < <(list_windows)
+}
+
+# One line per window: id, pane count, width, height, current label setting.
+list_windows() {
+  local _format='#{window_id} #{window_panes}'
+  _format+=' #{window_width} #{window_height}'
+  _format+=' #{pane-border-status}'
+  "${TMUX_CMD[@]}" list-windows -a -F "$_format"
+}
+
+
+#------------------------------------------------------------------------------
+# Helper functions
+#------------------------------------------------------------------------------
+# log <line>: appends to LABELS_LOG, if it is set.
+log() {
+  [[ -z $LABELS_LOG ]] || echo "$*" >> "$LABELS_LOG"
+}
+
+fatal() {
+  echo "FATAL - tmux-pane-labels: $*" >&2
+  exit 1
+}
+
+
+#------------------------------------------------------------------------------
+# Main
+#------------------------------------------------------------------------------
+main "$@"
