@@ -13,6 +13,11 @@ This project is a combination of my old dotfiles:
 Planned work and ideas are tracked in [docs/follow-ups.md](docs/follow-ups.md).
 
 
+## Conventions
+
+- Shell scripts: [docs/convention-shell-style.md](docs/convention-shell-style.md).
+
+
 ## Upgrade/update cheetsheet
 
 ```shell
