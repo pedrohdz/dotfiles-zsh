@@ -20,11 +20,19 @@ behaviour, such as `capture-pane -J` joining wrapped lines or what
 `list-windows` reports.  A script that is all tmux logic (`tmux-pane-labels`)
 has only an `integration-tmux/` file.
 
+## With make
+
+`make test-bats` runs both directories, and `make tests/bats/unit@test-bats`
+runs one (the name is the directory and the task, `PATH@TASK`).  `make help`
+lists the rest.
+
 ## For agents
 
 **Do not run `integration-tmux/`.**  Agent sessions in this repo are denied
 `tmux` commands, and starting a tmux server through `bats`, `make` or a script
-is the same action by another route.  Run `unit/` yourself, write
+is the same action by another route, so `make test-bats`, `make test` and
+`make pre-commit-all` are off limits too.  Run `unit/` yourself
+(`make tests/bats/unit@test-bats`), write
 `integration-tmux/` tests, and ask the user to run them and paste the output.
 
 ## Writing tests

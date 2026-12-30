@@ -5,10 +5,27 @@ disagree, fix the Makefile.  The shell rules in
 [convention-shell-style.md](convention-shell-style.md) apply to recipes and to
 the scripts they call.
 
-Nothing enforces this file yet.  A planned `lint-makefile` check will cover the
-target-name and `.PHONY` rules; the rest is left to review.  This repo has no
-`Makefile` yet.  The Validate section (rule 4) and `lint-makefile` land in
-later commits on the `makefile` branch.
+`lint-makefile` (`scripts/lint-makefile.sh`) enforces what a program can, by
+reading Make's own database (`make -pq`) rather than the text of the file.
+It runs make in the C locale, because the database markers it reads are
+translated otherwise.  It checks:
+
+- the preamble settings, and that `-j` and `-k` are not set (rule 2);
+- that `make help` works, and that `help` is the default goal (rules 2, 15);
+- that every public target has a `## name: description` line, no private
+  target has one, and each `##` line names a target (rule 14);
+- that a target which is not a file is `.PHONY` (rule 13);
+- lowercase, dash-delimited names, and that `all`, `check` and `distclean`
+  are not defined (rules 9, 23);
+- that a `PATH@TASK` target has an existing `PATH` and a global `TASK`, that
+  a target with a `/` and no `@` is a file, and that no plain pattern rule
+  exists (rules 11, 12).
+
+The rest is left to review: the section layout (3), the Validate block (4),
+recipe length (5, 6), variable naming and assignment (7, 8), the meaning of
+the reserved first tokens and leaf versus umbrella naming (9, 10), the color
+rules (15), the banner (16), `-j` safety and the gates (17, 18), and
+everything from rule 19 on.
 
 ## Rules
 
@@ -72,7 +89,8 @@ later commits on the `makefile` branch.
     targets, and never run an interactive target under `-j`.
 18. Compose gates from leaves: `pre-commit-fast` (lint), `pre-commit-slow`
     (the rest) and `pre-commit-all` (fast, `.WAIT`, slow).  Run the secrets
-    check first.
+    check first, with `.WAIT` after it, because prerequisites alone do not
+    order a `-j` run.
 19. Use `include` for a file the Makefile needs and `-include` only for an
     optional one.
 20. Renaming a target means `grep` for the old name and updating every caller
@@ -94,10 +112,12 @@ later commits on the `makefile` branch.
     Nothing but `make clean-dist`, typed by name, removes `DIST_DIR`.  There
     is no `distclean`.
 24. A clean recipe removes named directories only: one of the variables in
-    rule 21 or a literal tool directory.  It refuses an empty name, more than
-    one word, an absolute path, `.` and any `..`, quotes the name with
-    apostrophes escaped, never uses `git clean -x`, and does not silence the
-    command, so make prints what it removes.
+    rule 21 or a literal tool directory.  It runs `scripts/safe-rm.sh`, which
+    refuses an empty name, more than one word, an absolute path, any `.` or
+    `..` component and a symlink above the last component, and prints what it
+    removes.  The name travels in the
+    environment (`SAFE_RM_DIR`), never in a command line, so it needs no
+    quoting.  A recipe never uses `git clean -x`.
 25. Relocate a tool's cache into `CACHE_DIR` with an exported variable where
     the tool supports one.  Ignore in git whatever a tool can still create
     in the tree.
@@ -224,36 +244,14 @@ applies to it.  A plain `%@task:` rule is not phony and does not appear in
 ## help: Show this help
 .PHONY: help
 help:
-	@color=0; \
-	if [ -t 1 ] && [ -z "$${NO_COLOR:-}" ]; then color=1; fi; \
-	awk -v color="$$color" ' \
-	  /^##  / && ok { \
-	    sub(/^##  +/, ""); cont[n] = cont[n] "\n" $$0; next \
-	  } \
-	  /^## / && match($$0, /^## [^ :]+: /) { \
-	    n++; ok = 1; \
-	    names[n] = substr($$0, 4, RLENGTH - 5); \
-	    descs[n] = substr($$0, RLENGTH + 1); \
-	    if (length(names[n]) > width) width = length(names[n]); \
-	    next \
-	  } \
-	  { ok = 0 } \
-	  END { \
-	    for (i = 2; i <= n; i++) \
-	      for (j = i; j > 1 && names[j - 1] > names[j]; j--) { \
-	        t = names[j]; names[j] = names[j - 1]; names[j - 1] = t; \
-	        t = descs[j]; descs[j] = descs[j - 1]; descs[j - 1] = t; \
-	        t = cont[j];  cont[j]  = cont[j - 1];  cont[j - 1]  = t; \
-	      } \
-	    pad = sprintf("%" width "s", ""); \
-	    for (i = 1; i <= n; i++) { \
-	      on = color ? "\033[36m" : ""; off = color ? "\033[0m" : ""; \
-	      printf "%s%-" width "s%s  %s\n", on, names[i], off, descs[i]; \
-	      m = split(cont[i], c, "\n"); \
-	      for (k = 2; k <= m; k++) printf "%s  %s\n", pad, c[k]; \
-	    } \
-	  }' $(MAKEFILE_LIST)
+	@./scripts/make-help.sh $(MAKEFILE_LIST)
 ```
+
+The recipe is a script, not inline awk, because the formatting needs a
+conditional and a loop (rule 5).  `scripts/make-help.sh` is the reference
+implementation: copy it with the Makefile.  It reads the `##` lines of every
+file in `MAKEFILE_LIST` and prints them as a table.  It needs only bash and
+awk, so `help` works outside the nix-shell.
 
 A `##` line counts as documentation only when it starts with a name made of
 non-space, non-colon characters, then `: `.  Any other `## text` is an
@@ -294,57 +292,55 @@ BUILD_DIR ?= build
 CACHE_DIR ?= .cache
 DIST_DIR  ?= dist
 
-# sq STR: STR as one single-quoted shell word, apostrophes escaped.
-sq = '$(subst ','\'',$(1))'
-
-# safe_rm DIR: remove one named directory.  Refuses an empty name, more than
-# one word, an absolute path, '.', and anything containing '..'.
-safe_rm = $(if $(and $(strip $(1)),\
-                     $(if $(word 2,$(1)),,x),\
-                     $(filter-out /% .,$(strip $(1))),\
-                     $(if $(findstring ..,$(1)),,x)),\
-            rm -rf -- $(call sq,$(strip $(1))),\
-            $(error Refusing to remove '$(1)'))
-
 ## clean: Remove $(BUILD_DIR)/
 .PHONY: clean
+clean: export SAFE_RM_DIR := $(BUILD_DIR)
 clean:
 	$(info $(SECTION))
-	$(call safe_rm,$(BUILD_DIR))
+	./scripts/safe-rm.sh
 
 ## clean-cache: Remove $(CACHE_DIR)/ (downloads and tool caches)
 .PHONY: clean-cache
+clean-cache: export SAFE_RM_DIR := $(CACHE_DIR)
 clean-cache:
 	$(info $(SECTION))
-	$(call safe_rm,$(CACHE_DIR))
+	./scripts/safe-rm.sh
 
 ## clean-dist: Remove $(DIST_DIR)/ (deliverables; never part of clean-all)
 .PHONY: clean-dist
+clean-dist: export SAFE_RM_DIR := $(DIST_DIR)
 clean-dist:
 	$(info $(SECTION))
-	$(call safe_rm,$(DIST_DIR))
+	./scripts/safe-rm.sh
 
 ## clean-venv: Remove .venv/
 .PHONY: clean-venv
+clean-venv: export SAFE_RM_DIR := .venv
 clean-venv:
 	$(info $(SECTION))
-	$(call safe_rm,.venv)
+	./scripts/safe-rm.sh
 
 ## clean-all: Run clean, clean-cache and every clean-<tool> (not clean-dist)
 .PHONY: clean-all
 clean-all: clean clean-cache clean-venv
 ```
 
-The `$(error)` is in the recipe, so Make raises it only when that target
-runs: a typo'd or empty variable stops `clean` and leaves `help` working.
-The guard checks the value as a whole: a value of several words, such as
-`/tmp/x cache`, is refused even though one word of it is fine, and `sq` turns
-an apostrophe into `'\''`, so a name like `a';cmd;#` is one directory name and
-never reaches the shell as code.  Paths contain no whitespace (rule 8), so the
-one-word check costs nothing real.  The
-command is not silenced with `@`, so the output shows what was removed.  A
-recipe never uses `git clean -x`.  It deletes every ignored file, and ignored
-files are where decrypted secrets and local configuration live.
+The target-specific `export` hands the value to the script as an environment
+variable, so no quoting is involved: a name such as `a';cmd;#` is one
+directory name and never reaches a shell as code.  `scripts/safe-rm.sh`
+checks the value as a whole.  A value of several words, such as
+`/tmp/x cache`, is refused even though one word of it is fine.  A name with a
+`.` or `..` component, or `..` anywhere, is refused too.  So is a path that
+goes through a symlink, such as `link/cache` where `link` points outside the
+checkout, because `rm` would follow it.  A symlink as the last component is
+fine: `rm` removes the link, not what it points to.  Paths contain no
+whitespace (rule 8), so the one-word check costs nothing real.  The script
+prints `:: removing 'NAME'`, so the output shows what was removed, and `rm`
+gets `--` so a name that starts with a dash is not an option.  The refusal
+happens when the target runs, so a typo'd or empty variable stops `clean` and
+leaves `help` working.  A recipe never uses `git clean -x`.  It deletes every
+ignored file, and ignored files are where decrypted secrets and local
+configuration live.
 
 Directories a target needs are made with an order-only prerequisite, which
 runs `mkdir` once and ignores the directory's timestamp:
@@ -416,8 +412,15 @@ Do not use `.NOTPARALLEL`; it turns parallelism off for the whole file.
 
 `pre-commit-fast` is the cheap set, safe to run from a git hook: the secrets
 check first, then the other `lint-*` leaves.  `pre-commit-slow` is the rest.
-`pre-commit-all` runs both, fast first.  There is no `all` target; a bare
-`make` prints help.
+`pre-commit-all` runs both, fast first, and `pre-commit` is a short name for
+it.  There is no `all` target; a bare `make` prints help.
+
+Prerequisites alone do not order a `-j` run, so the secrets check gets a
+`.WAIT` after it:
+
+```make
+lint: lint-gitleaks .WAIT lint-makefile lint-nix lint-shellcheck
+```
 
 ### Messages
 

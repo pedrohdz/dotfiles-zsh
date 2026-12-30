@@ -89,10 +89,15 @@ Ideas for streamlining `home/.local/bin/tmux-url-picker`.
 - [x] BATS tests under `tests/bats/` for `tmux-url-picker` and
   `tmux-pane-labels`: see `tests/bats/README.md`.  Still to do: a
   `docs/convention-bats.md`, and tests for the hooks in `tmux.conf`.
-- [ ] Run the existing zsh and Python test suites inside `shell.nix`.  Not tried
-  yet.
-- [ ] Re-run the pane-label test harness now that the hooks use slot `[100]`.
-  It was last run before that change.
+- [x] Run the existing zsh and Python test suites inside `shell.nix`.  Both
+  pass (`make test-zsh`, `make test-python`).  `tests/zsh/test-dirring.zsh`
+  needed a fix first: it assumed `TMPDIR=/tmp`.
+- [ ] Make `lint-shellcheck` cover the scripts listed in `SHELLCHECK_SKIP` in
+  the `Makefile`.  Each fails `shellcheck` today; fix one and delete it from
+  the list.
+- [x] Re-run the pane-label test harness now that the hooks use slot `[100]`.
+  Done 2026-12-30: all 18 `integration-tmux` tests pass under
+  `make -j pre-commit-all`.
 - [x] Align the two new tmux scripts with
   `docs/convention-shell-style.md`.  Done; the BATS tests in
   `tests/bats` stay green.

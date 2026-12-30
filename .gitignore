@@ -123,3 +123,15 @@ tags
 # Project local
 #------------------------------------------------------------------------------
 /tmp/
+
+# Written by shell.nix's shellHook: the id of this checkout's nix-shell, which
+# the Makefile compares with $DOTFILES_ZSH_SHELL.
+/.nix-shell-id
+
+# Tool caches, kept apart from the sources so `make clean-cache` can remove
+# them.  Slow to regenerate, hence not in build/.
+/.cache/
+
+# Python bytecode, for the times a tool is run by hand and ignores
+# PYTHONPYCACHEPREFIX.
+__pycache__/
