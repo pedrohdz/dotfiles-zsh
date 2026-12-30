@@ -56,10 +56,13 @@ setup_each() {
   test_description "Happy test for 'd' command"
   setup_each
 
+  # The separator under 'Path' is as wide as the longest path listed.
+  local -i _width=$(( ${#_TEST_DIRS} + 2 ))
+  local _dashes=${(l:${_width}::-:)""}
   local _expected_blob=
   IFS= read -r -d '' _expected_blob <<-EOT
 		IdxF  IdxB  Path
-		----  ----  ------------------------------
+		----  ----  $_dashes
 		            $_TEST_DIRS
 		   1    -7  $_TEST_DIRS/a
 		   2    -6  $_TEST_DIRS/b
@@ -93,10 +96,13 @@ setup_each() {
   test_description "Happy test for 'd 0' command"
   setup_each
 
+  # The separator under 'Path' is as wide as the longest path listed.
+  local -i _width=$(( ${#_TEST_DIRS} + 2 ))
+  local _dashes=${(l:${_width}::-:)""}
   local _expected_blob=
   IFS= read -r -d '' _expected_blob <<-EOT
 		IdxF  IdxB  Path
-		----  ----  ------------------------------
+		----  ----  $_dashes
 		            $_TEST_DIRS
 		   1    -7  $_TEST_DIRS/a
 		   2    -6  $_TEST_DIRS/b
@@ -384,9 +390,13 @@ _test_fail_on_empty_stack() {
   test_description "Empty stack displays list on 'd 0' command"
   setup_each_empty_stack
 
+  # The separator under 'Path' is as wide as the longest path listed.
+  local -i _width=$(( ${#_TEST_DIRS} + 0 ))
+  local _dashes=${(l:${_width}::-:)""}
+
   IFS= read -r -d '' _expected_blob <<-EOT
 		IdxF  IdxB  Path
-		----  ----  ----------------------------
+		----  ----  $_dashes
 		            $_TEST_DIRS
 		EOT
 
