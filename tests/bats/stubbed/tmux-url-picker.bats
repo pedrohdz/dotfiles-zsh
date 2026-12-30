@@ -2,9 +2,10 @@
 #
 # home/.local/bin/tmux-url-picker.  --extract is plain text in, text out.  The
 # picking and copying run against a fake tmux that logs its calls and a fake
-# fzf, so nothing here starts a tmux server (tmux-url-picker-real.bats does).
+# fzf, so nothing here starts a tmux server (real-tmux/tmux-url-picker.bats
+# does).
 
-load test_helper
+load ../test_helper
 
 setup() {
   make_stubs

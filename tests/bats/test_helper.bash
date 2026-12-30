@@ -1,13 +1,15 @@
 # shellcheck shell=bash
 #
-# Shared setup for tests/bats/*.bats (load it with `load test_helper`).
+# Shared setup for the tests under tests/bats (load it with
+# `load ../test_helper`).  stubbed/ runs against fakes and starts no tmux;
+# real-tmux/ starts a private tmux server.
 
 bats_require_minimum_version 1.5.0
 bats_load_library bats-support
 bats_load_library bats-assert
 bats_load_library bats-file
 
-REPO_DIR="$(builtin cd -- "$(dirname -- "$BATS_TEST_FILENAME")/../.." &> /dev/null && pwd)"
+REPO_DIR="$(builtin cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." &> /dev/null && pwd)"
 BIN_DIR="$REPO_DIR/home/.local/bin"
 
 
