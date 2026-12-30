@@ -30,7 +30,15 @@ alias wget-continue='wget --tries=50 --continue --waitretry=2'
 # Cleanup commands
 alias cbackups='find . -name "*~" -exec rm -v \{\} \;'
 alias chomeshick='find \
-  ~/.ssh ~/.local ~/.config ~/.tmux ~/.private ~/.agent-harness-wrapper \
+  ~/.agent-harness-wrapper \
+  ~/.aws \
+  ~/.codex \
+  ~/.config \
+  ~/.local \
+  ~/.private \
+  ~/.ssh \
+  ~/.tmux \
+  ~/Library/Preferences/glow \
   -path ~/.local/share/containers -prune -o \
   -xtype l -print \
   -exec rm "{}" ";"'
