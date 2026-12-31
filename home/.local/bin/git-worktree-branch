@@ -6,13 +6,27 @@ set -o pipefail
 
 BRANCH=${1:?Usage: $0 <branch-name> [base-ref]}
 DIRECTORY="@${BRANCH}"
-BASE=${2:-origin/main}
 
-# Create branch locally
+# The base defaults to origin's default branch, only looked up when no base is
+# given.  A bare clone's HEAD names it, and the common dir finds the bare
+# repository from inside a worktree too.  The full ref is read and stripped,
+# because --short returns "heads/x" when a tag is also named "x".
+if [[ -n ${2:-} ]]; then
+  BASE=$2
+else
+  common_dir=$(git rev-parse --git-common-dir)
+  head_ref=$(git --git-dir="$common_dir" symbolic-ref HEAD) || {
+    echo "ERROR - No base given, and the repository HEAD is not a branch." >&2
+    exit 1
+  }
+  BASE=origin/${head_ref#refs/heads/}
+fi
+
+# Create the branch locally, not tracking its base
 git branch --no-track "$BRANCH" "$BASE" \
   || echo "WARNING - Branch '$BRANCH' already exists."
 
-# Add worktree tracking the new remote branch
+# Add a worktree for the new branch
 git worktree add --relative-paths "${DIRECTORY}" "${BRANCH}"
 
 echo "Done. Worktree '$BRANCH' created in './$DIRECTORY/'."

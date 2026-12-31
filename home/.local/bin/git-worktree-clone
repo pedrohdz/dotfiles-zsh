@@ -6,17 +6,21 @@ set -o errexit
 
 repo_uri=${1:?Provide the URI for the git repository as the first argument}
 
-target_dir=${repo_uri##*/}
+target_dir=${repo_uri%/}
+target_dir=${target_dir##*/}
 
 mkdir -p "$target_dir"
 git clone --bare "$repo_uri" "$target_dir/.bare"
 echo "gitdir: .bare" > "$target_dir/.git"
 git -C "$target_dir" config worktree.useRelativePaths true
-git -C "$target_dir" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+git -C "$target_dir" config remote.origin.fetch \
+    "+refs/heads/*:refs/remotes/origin/*"
 git -C "$target_dir" fetch --all
 
 default_branch_ref=$(git -C "$target_dir" symbolic-ref HEAD)
 default_branch_name=${default_branch_ref##*/}
 
-git -C "$target_dir" worktree add --relative-paths "@${default_branch_name}" "$default_branch_name"
-git -C "$target_dir" branch --set-upstream-to="origin/$default_branch_name" "$default_branch_name"
+git -C "$target_dir" worktree add --relative-paths \
+    "@${default_branch_name}" "$default_branch_name"
+git -C "$target_dir" branch \
+    --set-upstream-to="origin/$default_branch_name" "$default_branch_name"

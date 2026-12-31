@@ -108,6 +108,56 @@ $(cat "$STATE/tmux.log")"
 
 
 #------------------------------------------------------------------------------
+# Real git, isolated
+#------------------------------------------------------------------------------
+# git_isolate: git reads only a config file inside the test's temp directory,
+# and no repository leaks in from the environment.  The config sets an
+# identity and `main` as the initial branch, and deliberately leaves
+# worktree.useRelativePaths unset.
+git_isolate() {
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+  export GIT_CONFIG_SYSTEM=/dev/null
+  export GIT_CONFIG_GLOBAL="$BATS_TEST_TMPDIR/gitconfig"
+  git config --file "$GIT_CONFIG_GLOBAL" user.name 'Test User'
+  git config --file "$GIT_CONFIG_GLOBAL" user.email 'test@example.com'
+  git config --file "$GIT_CONFIG_GLOBAL" init.defaultBranch main
+}
+
+# make_origin <dir> [branch]: a repository on <branch> (default main) with one
+# commit, to clone from.
+make_origin() {
+  git init --quiet --initial-branch="${2:-main}" "$1"
+  git -C "$1" commit --quiet --allow-empty --message 'first'
+}
+
+# assert_relative_links <project> <worktree>: both link files of <worktree>
+# (a directory name inside <project>) hold relative paths: the worktree's
+# `.git` file and the matching `gitdir` file in the bare repository.
+assert_relative_links() {
+  local _project=$1 _worktree=$2
+  local _dotgit _admin
+  _dotgit=$(sed -n 's/^gitdir: //p' "$_project/$_worktree/.git")
+  [[ -n $_dotgit ]] || fail "no gitdir line in $_project/$_worktree/.git"
+  [[ $_dotgit != /* ]] || fail "absolute path in .git file: $_dotgit"
+  _admin=$(cat "$_project/.bare/worktrees/$_worktree/gitdir")
+  [[ -n $_admin ]] || fail "empty gitdir file for $_worktree"
+  [[ $_admin != /* ]] || fail "absolute path in worktrees gitdir: $_admin"
+}
+
+# assert_worktree_survives_move <project> <worktree>: moves <project> to a new
+# name and checks that git still works in <worktree> and calls no worktree
+# prunable.
+assert_worktree_survives_move() {
+  local _moved="$1-moved"
+  mv "$1" "$_moved"
+  git -C "$_moved/$2" status --short
+  run git -C "$_moved" worktree list --porcelain
+  assert_success
+  refute_output --partial prunable
+}
+
+
+#------------------------------------------------------------------------------
 # A real, private tmux server
 #------------------------------------------------------------------------------
 # start_tmux: points every tmux call in the test (and in the scripts it runs)
