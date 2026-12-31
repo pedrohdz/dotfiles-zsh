@@ -12,4 +12,5 @@ git init --bare "$target_dir/.bare"
 echo "gitdir: .bare" > "$target_dir/.git"
 git -C "$target_dir" config worktree.useRelativePaths true
 
-git -C "$target_dir" worktree add --relative-paths --orphan -b "$default_branch" "@${default_branch}"
+git -C "$target_dir" worktree add --relative-paths --orphan \
+    -b "$default_branch" "@${default_branch}"
