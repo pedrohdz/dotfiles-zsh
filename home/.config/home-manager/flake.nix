@@ -77,6 +77,13 @@
           };
         };
 
+        ubuntu2604 = {
+          system = "aarch64-linux";
+          users = {
+            tester = "/home/tester";
+          };
+        };
+
         github-action-runner = {
           system = "x86_64-linux";
           users = {
