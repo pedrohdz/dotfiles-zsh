@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -361,9 +362,11 @@ class ProgressTests(TreeCase):
     def test_long_status_is_truncated(self):
         stream = io.StringIO()
         line = cdd.StatusLine(stream)
-        line.update("x" * 500, force=True)
-        self.assertLess(len(stream.getvalue()), 200)
-        self.assertIn("...", stream.getvalue())
+        # Pin the width: it otherwise follows the terminal running the test.
+        with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
+            line.update("x" * 500, force=True)
+        # Erase prefix, then the text cut to 79 columns ending in "...".
+        self.assertEqual(stream.getvalue(), "\r\x1b[K" + "x" * 76 + "...")
 
 
 class FindRunningTests(unittest.TestCase):
