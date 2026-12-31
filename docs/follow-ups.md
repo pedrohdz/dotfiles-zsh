@@ -108,6 +108,15 @@ Ideas for streamlining `home/.local/bin/tmux-url-picker`.
 - [ ] Bumping the packaged `cf` CLI is manual: see the steps in
   `home/.config/home-manager/pkgs/cf/default.nix`.  Dependabot cannot do it,
   because `miniflare` pins exact dependency versions.
+- [ ] Drop the nixpkgs 26.05 pin for `hopenpgp-tools`.  It is broken in 26.11
+  (and `nixos-unstable`) because its Haskell dependency `rank2classes` is on
+  nixpkgs' broken list ([`broken.yaml`][broken], Hydra failure 2026-12-23), so
+  `home/.config/home-manager/modules/pinned-2605.nix` takes it from a second
+  nixpkgs input.  When `rank2classes` leaves that list, move the package back
+  into `home.nix`, delete the module, and remove the `nixpkgs-2605` input.
+  The pin is a stopgap: 26.05 reaches end of life around the end of 2026.
+
+[broken]: https://github.com/NixOS/nixpkgs/blob/nixos-26.11/pkgs/development/haskell-modules/configuration-hackage2nix/broken.yaml
 
 
 ## Ideas

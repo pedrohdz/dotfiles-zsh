@@ -134,7 +134,6 @@ in {
     graphviz
     grepcidr
     haskellPackages.argon2
-    haskellPackages.hopenpgp-tools
     htop
     imagemagick
     inetutils
@@ -178,7 +177,7 @@ in {
     qrencode
     ripgrep
     scrypt
-    silver-searcher
+    silver-searcher-ng
     smbclient-ng
     socat
     ssh-audit
