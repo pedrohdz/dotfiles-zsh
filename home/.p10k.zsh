@@ -66,6 +66,7 @@
     # =========================[ Line #1 ]=========================
     #terraform_version       # terraform version (https://www.terraform.io)
     vcs                     # git status
+    git_fallback            # git status when gitstatusd cannot open the repo
     direnv                  # direnv status (https://direnv.net/)
     asdf                    # asdf version manager (https://github.com/asdf-vm/asdf)
     anaconda                # conda environment (https://conda.io/)
@@ -498,6 +499,147 @@
   typeset -g POWERLEVEL9K_VCS_LOADING_CONTENT_EXPANSION='${$((my_git_formatter(0)))+${my_git_format}}'
   # Enable counters for staged, unstaged, etc.
   typeset -g POWERLEVEL9K_VCS_{STAGED,UNSTAGED,UNTRACKED,CONFLICTED,COMMITS_AHEAD,COMMITS_BEHIND}_MAX_NUM=-1
+
+  # Fallback Git segment for repos that gitstatusd cannot open.
+  #
+  # gitstatusd bundles an old libgit2 that refuses repos using
+  # extensions.relativeWorktrees (set by worktree.useRelativePaths).  For
+  # those p10k shows nothing, so this segment fills in.  It runs only for a
+  # repo whose config enables that extension, decided from the repo itself:
+  # the async gitstatus result (VCS_STATUS_RESULT) can still be `tout` when
+  # the prompt is built, and the late reply rebuilds only the `vcs` segment.
+  #
+  # The branch is read straight from HEAD (no fork).  Counters, upstream and
+  # ahead/behind come from one `git status`, bounded by a timeout.  If that
+  # times out, the branch is shown alone in the grey "stale" style, followed
+  # by a red x and the timeout.  If `git status` fails outright (say, an old
+  # git that rejects the repo), a red x and `git <exit code>` are shown.
+  # Neither case is silent.
+  #
+  # Seconds to wait for `git status` before giving up on the counters.
+  typeset -g P10K_GIT_FALLBACK_TIMEOUT=0.2
+  # `no` skips untracked files (the ?N counter): much faster in huge repos.
+  # Other values: normal, all.
+  typeset -g P10K_GIT_FALLBACK_UNTRACKED_FILES=normal
+  # 1: mark a failing `git status` (red x, `git`, exit code); 0: stay silent.
+  typeset -g P10K_GIT_FALLBACK_SHOW_ERRORS=1
+
+  function prompt_git_fallback() {
+    emulate -L zsh
+
+    # p10k leaves P9K_CONTENT set to the previous segment's text, and
+    # my_git_formatter echoes it back when non-empty.  Clear it here.
+    local P9K_CONTENT=
+
+    # Find the work tree: the nearest directory holding a `.git` entry.
+    local workdir=$PWD
+    while [[ $workdir != / && ! -e $workdir/.git ]]; do
+      workdir=${workdir:h}
+    done
+    [[ -e $workdir/.git ]] || return
+    [[ $workdir == $~POWERLEVEL9K_VCS_DISABLED_WORKDIR_PATTERN ]] && return
+
+    # Locate the git directory.  `.git` is a directory, or a file reading
+    # `gitdir: <path>` (relative paths are relative to the work tree).
+    local gitdir=$workdir/.git
+    if [[ -f $gitdir ]]; then
+      local link
+      { link=$(<$gitdir) } 2>/dev/null
+      [[ $link == 'gitdir: '* ]] || return
+      gitdir=${link#gitdir: }
+      [[ $gitdir == /* ]] || gitdir=$workdir/$gitdir
+    fi
+
+    # Only repos that enable extensions.relativeWorktrees, which gitstatusd
+    # cannot open.  The setting lives in the common git directory's config
+    # (a worktree's git directory names it in `commondir`).
+    local commondir=$gitdir config
+    if [[ -f $gitdir/commondir ]]; then
+      { commondir=$(<$gitdir/commondir) } 2>/dev/null
+      [[ $commondir == /* ]] || commondir=$gitdir/$commondir
+    fi
+    { config=$(<$commondir/config) } 2>/dev/null
+    [[ ${(L)config} == *relativeworktrees* ]] || return
+
+    # Branch (or detached commit) straight from HEAD.
+    local head
+    { head=$(<$gitdir/HEAD) } 2>/dev/null
+    [[ -n $head ]] || return
+    # Shadow every VCS_STATUS_* variable my_git_formatter reads: gitstatus
+    # leaves the previous repo's values behind (a stale `wip`, stash count,
+    # tag, ...).
+    local VCS_STATUS_LOCAL_BRANCH= VCS_STATUS_COMMIT= VCS_STATUS_TAG= \
+          VCS_STATUS_COMMIT_SUMMARY= VCS_STATUS_REMOTE_BRANCH= \
+          VCS_STATUS_ACTION=
+    local -i VCS_STATUS_COMMITS_AHEAD=0 VCS_STATUS_COMMITS_BEHIND=0 \
+             VCS_STATUS_PUSH_COMMITS_AHEAD=0 VCS_STATUS_PUSH_COMMITS_BEHIND=0 \
+             VCS_STATUS_STASHES=0 VCS_STATUS_HAS_UNSTAGED=0 \
+             VCS_STATUS_NUM_STAGED=0 VCS_STATUS_NUM_UNSTAGED=0 \
+             VCS_STATUS_NUM_UNTRACKED=0 VCS_STATUS_NUM_CONFLICTED=0
+    if [[ $head == 'ref: refs/heads/'* ]]; then
+      VCS_STATUS_LOCAL_BRANCH=${head#ref: refs/heads/}
+    else
+      VCS_STATUS_COMMIT=$head
+    fi
+
+    # Counters and upstream: one bounded, lock-free `git status`.
+    # --no-optional-locks keeps the prompt from refreshing the index and
+    # racing with the user's own git commands.
+    local -a git_command=(
+      command git --no-optional-locks status --porcelain=v2 --branch
+        --ignore-submodules=all --no-renames
+        --untracked-files=$P10K_GIT_FALLBACK_UNTRACKED_FILES
+    )
+    (( $+commands[timeout] )) && git_command=(
+      command timeout --kill-after=1 $P10K_GIT_FALLBACK_TIMEOUT
+        ${git_command[2,-1]}
+    )
+    local output line
+    local -i fresh=0 status_code
+    output=$(cd -q -- $workdir 2>/dev/null && "${git_command[@]}" 2>/dev/null)
+    status_code=$?
+    # 124 is `timeout` giving up: keep the branch, mark it stale.  Any other
+    # failure is an error, except in the bare project directory, which is
+    # simply not a work tree.  (git's `fatal:` exits 128 in both cases, so
+    # ask git whether this is a bare repo.)
+    local -i error_code=0
+    if (( status_code != 0 && status_code != 124 )); then
+      [[ $(cd -q -- $workdir 2>/dev/null && command git rev-parse \
+          --is-bare-repository 2>/dev/null) == true ]] && return
+      (( P10K_GIT_FALLBACK_SHOW_ERRORS )) || return
+      error_code=$status_code
+    fi
+    if (( status_code == 0 )); then
+      fresh=1
+      for line in "${(@f)output}"; do
+        case $line in
+          '# branch.upstream '*)
+            # gitstatus reports the branch on the remote, without the
+            # remote's name; the formatter expects the same.
+            VCS_STATUS_REMOTE_BRANCH=${${line#\# branch.upstream }#*/} ;;
+          '# branch.ab '*)
+            VCS_STATUS_COMMITS_AHEAD=${${line#\# branch.ab +}%% *}
+            VCS_STATUS_COMMITS_BEHIND=${line##* -} ;;
+          '1 '*|'2 '*)
+            [[ ${line[3]} != . ]] && (( VCS_STATUS_NUM_STAGED++ ))
+            [[ ${line[4]} != . ]] && (( VCS_STATUS_NUM_UNSTAGED++ )) ;;
+          'u '*) (( VCS_STATUS_NUM_CONFLICTED++ )) ;;
+          '? '*) (( VCS_STATUS_NUM_UNTRACKED++ )) ;;
+        esac
+      done
+    fi
+
+    my_git_formatter $fresh
+    # Nerd Font "times" (x) in red, then what went wrong: the timeout that
+    # was hit, or `git` and its exit code.
+    local x_icon=$'\uF00D'
+    if (( status_code == 124 )); then
+      my_git_format+=" %196F${x_icon}%244F ${P10K_GIT_FALLBACK_TIMEOUT}s"
+    elif (( error_code )); then
+      my_git_format+=" %196F${x_icon}%244F git ${error_code}"
+    fi
+    p10k segment -f 014 -t "$my_git_format"
+  }
 
   # Icon color.
   typeset -g POWERLEVEL9K_VCS_VISUAL_IDENTIFIER_COLOR=014

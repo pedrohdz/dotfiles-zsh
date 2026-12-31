@@ -47,6 +47,42 @@ install it.
 - Makefiles: [docs/convention-makefile.md](docs/convention-makefile.md).
 
 
+## Worktrees and the prompt
+
+Repos are bare clones with `@branch` worktrees.  The git config sets
+`worktree.useRelativePaths`, so the worktree links stay relative and work
+from any mount point.  That enables `extensions.relativeWorktrees`: a git
+that does not know it (Ubuntu's `/usr/bin/git` 2.43, for one) refuses the
+repo.  Convert an existing repo with `git worktree repair --relative-paths`,
+run from the project directory.
+
+`gitstatusd`, which feeds the p10k `vcs` segment, bundles an old libgit2
+that cannot open those repos.  The `git_fallback` segment in
+`home/.p10k.zsh` fills in: the branch comes from `HEAD`, the change counters
+from one `git status` capped at 200 ms.
+
+In a repo with many untracked or ignored files (`node_modules`, build
+output) on a slow mount such as virtiofs, that `git status` can exceed the
+limit.  The prompt then shows the branch, a red x and the limit, without the
+counters.  Fix it per repo, from inside a worktree:
+
+```shell
+git update-index --test-untracked-cache  # does the mount keep mtimes?
+git config core.untrackedCache true      # or: feature.manyFiles true
+git status                               # builds the cache, once
+```
+
+- The cache lives in each worktree's own index, so run `git status` once in
+  every worktree.
+- The prompt never writes the cache (`--no-optional-locks`); a plain git
+  command of yours refreshes it.
+- Do not use `core.fsmonitor` on such a mount: it misses changes made on the
+  other side.
+- Blunt alternative: `P10K_GIT_FALLBACK_UNTRACKED_FILES=no` skips untracked
+  files in every repo, at the cost of the `?N` counter.  The other knobs are
+  `P10K_GIT_FALLBACK_TIMEOUT` and `P10K_GIT_FALLBACK_SHOW_ERRORS`.
+
+
 ## Upgrade/update cheetsheet
 
 ```shell

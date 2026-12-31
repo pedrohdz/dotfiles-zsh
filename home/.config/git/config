@@ -70,6 +70,13 @@
 [branch]
   autosetupmerge = true
 
+[worktree]
+  # Link worktrees with relative paths so the bare-repo + @branch trees
+  # work from any mount point (/data/dev, ~/dev, /Users/pfh/dev).  This
+  # implies extensions.relativeWorktrees: a git that does not know it
+  # (e.g. Ubuntu's /usr/bin/git 2.43) refuses to open such repos.
+  useRelativePaths = true
+
 [push]
   default = tracking
 

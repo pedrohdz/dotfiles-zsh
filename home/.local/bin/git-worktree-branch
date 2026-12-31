@@ -13,6 +13,6 @@ git branch --no-track "$BRANCH" "$BASE" \
   || echo "WARNING - Branch '$BRANCH' already exists."
 
 # Add worktree tracking the new remote branch
-git worktree add "${DIRECTORY}" "${BRANCH}"
+git worktree add --relative-paths "${DIRECTORY}" "${BRANCH}"
 
 echo "Done. Worktree '$BRANCH' created in './$DIRECTORY/'."
