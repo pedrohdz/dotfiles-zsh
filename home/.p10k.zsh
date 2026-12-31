@@ -504,8 +504,10 @@
   #
   # gitstatusd bundles an old libgit2 that refuses repos using
   # extensions.relativeWorktrees (set by worktree.useRelativePaths).  For
-  # those p10k shows nothing, so this segment fills in: it runs only when
-  # the `vcs` segment found no repo, yet a `.git` entry exists above $PWD.
+  # those p10k shows nothing, so this segment fills in.  It runs only for a
+  # repo whose config enables that extension, decided from the repo itself:
+  # the async gitstatus result (VCS_STATUS_RESULT) can still be `tout` when
+  # the prompt is built, and the late reply rebuilds only the `vcs` segment.
   #
   # The branch is read straight from HEAD (no fork).  Counters, upstream and
   # ahead/behind come from one `git status`, bounded by a timeout.  If that
@@ -529,8 +531,6 @@
     # my_git_formatter echoes it back when non-empty.  Clear it here.
     local P9K_CONTENT=
 
-    [[ $VCS_STATUS_RESULT == norepo-* ]] || return
-
     # Find the work tree: the nearest directory holding a `.git` entry.
     local workdir=$PWD
     while [[ $workdir != / && ! -e $workdir/.git ]]; do
@@ -550,13 +550,30 @@
       [[ $gitdir == /* ]] || gitdir=$workdir/$gitdir
     fi
 
+    # Only repos that enable extensions.relativeWorktrees, which gitstatusd
+    # cannot open.  The setting lives in the common git directory's config
+    # (a worktree's git directory names it in `commondir`).
+    local commondir=$gitdir config
+    if [[ -f $gitdir/commondir ]]; then
+      { commondir=$(<$gitdir/commondir) } 2>/dev/null
+      [[ $commondir == /* ]] || commondir=$gitdir/$commondir
+    fi
+    { config=$(<$commondir/config) } 2>/dev/null
+    [[ ${(L)config} == *relativeworktrees* ]] || return
+
     # Branch (or detached commit) straight from HEAD.
     local head
     { head=$(<$gitdir/HEAD) } 2>/dev/null
     [[ -n $head ]] || return
-    local VCS_STATUS_LOCAL_BRANCH= VCS_STATUS_COMMIT= \
-          VCS_STATUS_REMOTE_BRANCH=
+    # Shadow every VCS_STATUS_* variable my_git_formatter reads: gitstatus
+    # leaves the previous repo's values behind (a stale `wip`, stash count,
+    # tag, ...).
+    local VCS_STATUS_LOCAL_BRANCH= VCS_STATUS_COMMIT= VCS_STATUS_TAG= \
+          VCS_STATUS_COMMIT_SUMMARY= VCS_STATUS_REMOTE_BRANCH= \
+          VCS_STATUS_ACTION=
     local -i VCS_STATUS_COMMITS_AHEAD=0 VCS_STATUS_COMMITS_BEHIND=0 \
+             VCS_STATUS_PUSH_COMMITS_AHEAD=0 VCS_STATUS_PUSH_COMMITS_BEHIND=0 \
+             VCS_STATUS_STASHES=0 VCS_STATUS_HAS_UNSTAGED=0 \
              VCS_STATUS_NUM_STAGED=0 VCS_STATUS_NUM_UNSTAGED=0 \
              VCS_STATUS_NUM_UNTRACKED=0 VCS_STATUS_NUM_CONFLICTED=0
     if [[ $head == 'ref: refs/heads/'* ]]; then
