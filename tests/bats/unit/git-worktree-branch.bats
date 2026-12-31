@@ -66,6 +66,29 @@ setup() {
     "$(git rev-parse origin/main)"
 }
 
+@test 'a tag named like the default branch does not change the base' {
+  git tag main origin/main
+  run "$BRANCH_SCRIPT" feature
+  assert_success
+  assert_equal "$(git -C '@feature' rev-parse HEAD)" \
+    "$(git rev-parse origin/main)"
+}
+
+@test 'with a detached HEAD, an explicit base still works' {
+  git update-ref --no-deref HEAD "$(git rev-parse origin/main)"
+  run "$BRANCH_SCRIPT" feature origin/main
+  assert_success
+  assert_dir_exists '@feature'
+}
+
+@test 'with a detached HEAD and no base, it fails and says why' {
+  git update-ref --no-deref HEAD "$(git rev-parse origin/main)"
+  run "$BRANCH_SCRIPT" feature
+  assert_failure
+  assert_output --partial 'HEAD is not a branch'
+  assert_not_exist '@feature'
+}
+
 @test 'a second argument picks the base' {
   git -C "$BATS_TEST_TMPDIR/upstream" branch base
   git -C "$BATS_TEST_TMPDIR/upstream" commit --quiet --allow-empty -m second
