@@ -8,7 +8,7 @@ target_dir=${1:?Provide the project directory name as the first argument}
 default_branch=${2:-main}
 
 mkdir -p "$target_dir"
-git init --bare "$target_dir/.bare"
+git init --bare --initial-branch="$default_branch" "$target_dir/.bare"
 echo "gitdir: .bare" > "$target_dir/.git"
 git -C "$target_dir" config worktree.useRelativePaths true
 

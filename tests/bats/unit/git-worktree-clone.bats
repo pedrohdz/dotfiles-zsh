@@ -35,6 +35,12 @@ setup() {
   assert_output main
 }
 
+@test 'a trailing slash on the URI does not change the project name' {
+  run "$CLONE" "$ORIGIN/"
+  assert_success
+  assert_dir_exists 'upstream/@main'
+}
+
 @test 'the default branch tracks origin' {
   "$CLONE" "$ORIGIN"
   run git -C 'upstream/@main' rev-parse --abbrev-ref 'main@{upstream}'

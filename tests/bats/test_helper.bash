@@ -123,10 +123,10 @@ git_isolate() {
   git config --file "$GIT_CONFIG_GLOBAL" init.defaultBranch main
 }
 
-# make_origin <dir>: a repository on branch main with one commit, to clone
-# from.
+# make_origin <dir> [branch]: a repository on <branch> (default main) with one
+# commit, to clone from.
 make_origin() {
-  git init --quiet "$1"
+  git init --quiet --initial-branch="${2:-main}" "$1"
   git -C "$1" commit --quiet --allow-empty --message 'first'
 }
 

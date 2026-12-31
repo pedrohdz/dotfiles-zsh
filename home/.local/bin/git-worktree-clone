@@ -6,7 +6,8 @@ set -o errexit
 
 repo_uri=${1:?Provide the URI for the git repository as the first argument}
 
-target_dir=${repo_uri##*/}
+target_dir=${repo_uri%/}
+target_dir=${target_dir##*/}
 
 mkdir -p "$target_dir"
 git clone --bare "$repo_uri" "$target_dir/.bare"

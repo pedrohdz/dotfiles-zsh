@@ -42,6 +42,13 @@ setup() {
   assert_output trunk
 }
 
+@test 'the bare repository HEAD names the default branch' {
+  git config --file "$GIT_CONFIG_GLOBAL" init.defaultBranch master
+  "$CREATE" proj trunk
+  run git -C proj symbolic-ref HEAD
+  assert_output refs/heads/trunk
+}
+
 @test 'both worktree link files hold relative paths' {
   "$CREATE" proj
   assert_relative_links proj '@main'

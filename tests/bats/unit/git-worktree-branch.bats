@@ -41,6 +41,31 @@ setup() {
     "$(git rev-parse origin/main)"
 }
 
+@test 'the base follows the default branch of the remote' {
+  local _origin="$BATS_TEST_TMPDIR/trunk-upstream"
+  make_origin "$_origin" trunk
+  mkdir "$BATS_TEST_TMPDIR/trunk-proj"
+  cd "$BATS_TEST_TMPDIR/trunk-proj"
+  git clone --quiet --bare "$_origin" .bare
+  echo 'gitdir: .bare' > .git
+  git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+  git fetch --quiet origin
+  run "$BRANCH_SCRIPT" feature
+  assert_success
+  assert_equal "$(git -C '@feature' rev-parse HEAD)" \
+    "$(git rev-parse origin/trunk)"
+}
+
+@test 'run from inside a worktree, the base is still the default branch' {
+  "$BRANCH_SCRIPT" first
+  git -C '@first' commit --quiet --allow-empty -m 'only on first'
+  cd '@first'
+  run "$BRANCH_SCRIPT" second
+  assert_success
+  assert_equal "$(git -C '@second' rev-parse HEAD)" \
+    "$(git rev-parse origin/main)"
+}
+
 @test 'a second argument picks the base' {
   git -C "$BATS_TEST_TMPDIR/upstream" branch base
   git -C "$BATS_TEST_TMPDIR/upstream" commit --quiet --allow-empty -m second
