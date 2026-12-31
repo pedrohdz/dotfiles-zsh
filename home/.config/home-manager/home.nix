@@ -209,7 +209,7 @@ in {
 
     # GNU Privacy Guard
     gnupg
-    (lib.optionals pkgs.stdenv.isDarwin [
+    (lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
       pinentry_mac # Broken!!!  Use the one from MacPorts
     ])
     # pinentry-qt
@@ -257,7 +257,7 @@ in {
     # ----
     # Linux only packages
     # ----
-    (lib.optionals pkgs.stdenv.isLinux [
+    (lib.optionals pkgs.stdenv.hostPlatform.isLinux [
       helm
       kbd
       netcat-openbsd
@@ -272,7 +272,7 @@ in {
     # ----
     # MacOS only packages
     # ----
-    (lib.optionals pkgs.stdenv.isDarwin [
+    (lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
       obsidian
       wezterm
     ])
