@@ -134,7 +134,6 @@ in {
     graphviz
     grepcidr
     haskellPackages.argon2
-    haskellPackages.hopenpgp-tools
     htop
     imagemagick
     inetutils
@@ -178,7 +177,7 @@ in {
     qrencode
     ripgrep
     scrypt
-    silver-searcher
+    silver-searcher-ng
     smbclient-ng
     socat
     ssh-audit
@@ -210,7 +209,7 @@ in {
 
     # GNU Privacy Guard
     gnupg
-    (lib.optionals pkgs.stdenv.isDarwin [
+    (lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
       pinentry_mac # Broken!!!  Use the one from MacPorts
     ])
     # pinentry-qt
@@ -258,7 +257,7 @@ in {
     # ----
     # Linux only packages
     # ----
-    (lib.optionals pkgs.stdenv.isLinux [
+    (lib.optionals pkgs.stdenv.hostPlatform.isLinux [
       helm
       kbd
       netcat-openbsd
@@ -273,7 +272,7 @@ in {
     # ----
     # MacOS only packages
     # ----
-    (lib.optionals pkgs.stdenv.isDarwin [
+    (lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
       obsidian
       wezterm
     ])

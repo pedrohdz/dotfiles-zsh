@@ -2,14 +2,16 @@
   description = "Home Manager configuration";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    # Pinned only for packages broken in 26.11; see modules/pinned-2605.nix.
+    nixpkgs-2605.url = "github:NixOS/nixpkgs/nixos-26.05";
     home-manager = {
-      url = "github:nix-community/home-manager/release-26.05";
+      url = "github:nix-community/home-manager/release-26.11";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
 
-  outputs = { nixpkgs, home-manager, ... }:
+  outputs = { nixpkgs, nixpkgs-2605, home-manager, ... }:
     let
       lib = nixpkgs.lib;
 
@@ -18,12 +20,18 @@
         config.allowUnfree = true;
       };
 
+      mkPkgs2605 = system: import nixpkgs-2605 {
+        inherit system;
+        config.allowUnfree = true;
+      };
+
       mkHm = system: username: homeDirectory:
         home-manager.lib.homeManagerConfiguration {
           pkgs = mkPkgs system;
-          modules = [ ./home.nix ];
+          modules = [ ./home.nix ./modules/pinned-2605.nix ];
           extraSpecialArgs = {
             inherit username homeDirectory;
+            pkgs2605 = mkPkgs2605 system;
           };
         };
 
