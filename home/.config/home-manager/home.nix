@@ -133,7 +133,6 @@ in {
     gnutar
     graphviz
     grepcidr
-    haskellPackages.argon2
     htop
     imagemagick
     inetutils

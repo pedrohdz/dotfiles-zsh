@@ -46,6 +46,14 @@
           };
         };
 
+        vortex-3 = {
+          system = "aarch64-darwin";
+          users = {
+            pedro = "/Users/pedro";
+            pfh = "/Users/pfh";
+          };
+        };
+
         lima-dev-vm = {
           system = "aarch64-linux";
           users = {
