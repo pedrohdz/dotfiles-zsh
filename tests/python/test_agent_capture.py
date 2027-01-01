@@ -1,0 +1,619 @@
+"""Tests for home/.local/bin/agent-capture.
+
+Run from the repo root:
+    python3 -m unittest discover -s tests/python -v
+
+Real processes and real files, all in temp directories: the script is run as
+a command, once with stdout on a pipe and, for the terminal behaviour, once
+with stdout on a pseudo-terminal.  Nothing is faked.  The clipboard and the
+bell are not tested (--no-copy, and commands that finish quickly).  Strings
+that look like secrets are built at run time, so that the repo's secret scan
+does not flag this file.
+"""
+
+import importlib.machinery
+import importlib.util
+import io
+import os
+import pty
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..", "..", "home", ".local", "bin", "agent-capture")
+FINISHED = "# ---- agent-capture: finished ----"
+
+
+def load_script():
+    # Don't leave a __pycache__ next to the script in home/.local/bin.
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("agent_capture", SCRIPT)
+    spec = importlib.util.spec_from_loader("agent_capture", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+ac = load_script()
+
+
+#------------------------------------------------------------------------------
+# Cleaning and scrubbing
+#------------------------------------------------------------------------------
+class CleanLineTests(unittest.TestCase):
+    def test_colour_and_cursor_codes_are_removed(self):
+        self.assertEqual(
+            ac.clean_line("\x1b[1;31mred\x1b[0m \x1b[2Kok"), "red ok")
+
+    def test_title_and_link_codes_are_removed(self):
+        self.assertEqual(ac.clean_line("\x1b]0;title\x07text"), "text")
+        self.assertEqual(
+            ac.clean_line("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\"), "link")
+
+    def test_a_progress_line_keeps_its_last_update(self):
+        self.assertEqual(ac.clean_line("10%\r50%\r100%"), "100%")
+
+    def test_a_trailing_erase_after_the_return_keeps_the_text(self):
+        self.assertEqual(ac.clean_line("done\r\x1b[K"), "done")
+
+    def test_crlf_and_other_control_characters(self):
+        self.assertEqual(ac.clean_line("line\r"), "line")
+        self.assertEqual(ac.clean_line("a\x00b\x07c\x08d"), "abcd")
+
+    def test_tabs_and_utf8_are_kept(self):
+        self.assertEqual(ac.clean_line("a\tb \u2192 c"), "a\tb \u2192 c")
+
+
+class ScrubberTests(unittest.TestCase):
+    def scrub(self, text):
+        return ac.Scrubber().line(text)
+
+    def test_key_value_secrets_keep_the_name_and_lose_the_value(self):
+        self.assertEqual(
+            self.scrub("export DB_PASSWORD=hunter22"),
+            "export DB_PASSWORD=<REDACTED>")
+        self.assertEqual(
+            self.scrub('{"api_key": "abc def"}'),
+            '{"api_key": <REDACTED>}')
+        self.assertEqual(
+            self.scrub("secret: s3cr3t!"), "secret: <REDACTED>")
+
+    def test_bearer_tokens(self):
+        out = self.scrub("Authorization: Bearer abcdef0123456789")
+        self.assertNotIn("abcdef0123456789", out)
+
+    def test_aws_keys(self):
+        key = "AKIA" + "ABCDEFGHIJKLMNOP"
+        self.assertEqual(self.scrub("key " + key), "key <AWS-KEY>")
+
+    def test_service_tokens(self):
+        token = "gh" + "p_" + "a" * 30
+        self.assertEqual(self.scrub("t=" + token + " x"), "t=<TOKEN> x")
+
+    def test_jwts(self):
+        jwt = "ey" + "J" + "hbGciOiJIUzI1NiJ9" + "." + "payload.sig"
+        self.assertEqual(self.scrub("jwt " + jwt), "jwt <JWT>")
+
+    def test_credentials_in_urls(self):
+        self.assertEqual(
+            self.scrub("git clone https://user:pw@example.com/x"),
+            "git clone https://<CREDS>@example.com/x")
+
+    def test_yubikey_otps(self):
+        otp = "ccccccbcdefg" + "hijklnrtuvcb" * 3
+        self.assertEqual(self.scrub("pw" + otp), "pw<OTP>")
+
+    def test_private_key_blocks_are_dropped_as_a_whole(self):
+        begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        end = "-----END " + "RSA PRIVATE KEY-----"
+        scrubber = ac.Scrubber()
+        self.assertEqual(scrubber.line(begin), "<PRIVATE KEY REDACTED>")
+        self.assertIsNone(scrubber.line("MIIEowIBAAKCAQEA"))
+        self.assertIsNone(scrubber.line(end))
+        self.assertEqual(scrubber.line("after"), "after")
+
+    def test_ordinary_output_is_left_alone(self):
+        for text in [
+                "commit 0765034a1b2c3d4e5f60718293a4b5c6d7e8f901",
+                "/nix/store/63l05dvbhn50bnzlrjc8l9i7yapvkpmi-openssh-10.6p2",
+                "author: Pedro",
+                "passenger: 4",
+                "3 passed, 0 failed in 0.02s"]:
+            with self.subTest(text=text):
+                self.assertEqual(self.scrub(text), text)
+
+
+class CaptureTests(unittest.TestCase):
+    def capture(self, chunks, head=1000, tail=1000, raw=False):
+        out = io.BytesIO()
+        cap = ac.Capture(out, raw, head, tail)
+        for chunk in chunks:
+            cap.feed(chunk)
+        cap.finish()
+        return out.getvalue().decode(), cap
+
+    def test_lines_split_across_chunks_are_joined(self):
+        text, _ = self.capture([b"hel", b"lo\nwor", b"ld\n"])
+        self.assertEqual(text, "hello\nworld\n")
+
+    def test_a_multibyte_character_split_across_chunks_survives(self):
+        data = "caf\u00e9\n".encode()
+        text, _ = self.capture([data[:4], data[4:]])
+        self.assertEqual(text, "caf\u00e9\n")
+
+    def test_a_last_line_without_a_newline_is_kept(self):
+        text, _ = self.capture([b"a\nb"])
+        self.assertEqual(text, "a\nb\n")
+
+    def test_invalid_utf8_does_not_fail(self):
+        text, _ = self.capture([b"a\xff\xfeb\n"])
+        self.assertIn("a", text)
+        self.assertIn("b", text)
+
+    def test_long_output_keeps_the_head_and_the_tail(self):
+        lines = ["line %03d\n" % number for number in range(100)]
+        text, cap = self.capture(
+            [line.encode() for line in lines], head=100, tail=50)
+        self.assertTrue(text.startswith("line 000\n"))
+        self.assertTrue(text.endswith("line 099\n"))
+        self.assertIn("bytes omitted", text)
+        self.assertNotIn("line 050\n", text)
+        self.assertEqual(cap.omitted + cap.written + cap.tail_bytes,
+                         sum(len(line) for line in lines))
+
+    def test_output_that_fits_has_no_omitted_note(self):
+        text, cap = self.capture([b"a\nb\n"])
+        self.assertNotIn("omitted", text)
+        self.assertEqual(cap.omitted, 0)
+
+    def test_scrubbing_can_be_turned_off(self):
+        text, _ = self.capture([b"password=hunter22\n"], raw=True)
+        self.assertEqual(text, "password=hunter22\n")
+        text, _ = self.capture([b"password=hunter22\n"])
+        self.assertEqual(text, "password=<REDACTED>\n")
+
+
+#------------------------------------------------------------------------------
+# The command
+#------------------------------------------------------------------------------
+class ScriptTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="agent-capture-test.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.work = os.path.join(self.tmp, "work")
+        self.cap = os.path.join(self.tmp, "cap")
+        os.makedirs(self.home)
+        os.makedirs(self.work)
+
+    def env(self, **extra):
+        env = {"PATH": os.environ["PATH"], "HOME": self.home,
+               "AGENT_CAPTURE_DIR": self.cap}
+        env.update(extra)
+        return {key: value for key, value in env.items() if value is not None}
+
+    def run_script(self, *args, stdin=b"", env=None, cwd=None, **extra):
+        return subprocess.run(
+            [SCRIPT, "--no-copy"] + list(args), input=stdin,
+            capture_output=True, cwd=cwd or self.work,
+            env=env or self.env(**extra), timeout=30)
+
+    def files(self, directory=None):
+        return sorted(os.listdir(directory or self.cap))
+
+    def latest(self, directory=None):
+        with open(os.path.join(directory or self.cap, "latest")) as fh:
+            return fh.read()
+
+
+class RunTests(ScriptTestCase):
+    def test_output_header_footer_and_exit_status(self):
+        done = self.run_script("--", "sh", "-c", "echo out; exit 3")
+        self.assertEqual(done.returncode, 3)
+        text = self.latest()
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "# agent-capture")
+        self.assertIn("# command: sh -c 'echo out; exit 3'", lines)
+        self.assertIn("# cwd: " + os.path.realpath(self.work), lines)
+        self.assertTrue(any(line.startswith("# host: ") for line in lines))
+        self.assertLess(lines.index("out"), lines.index(FINISHED))
+        self.assertIn("# exit: 3", lines)
+        for label in ("# started: ", "# ended: ", "# duration: ", "# cpu: "):
+            self.assertTrue(any(line.startswith(label) for line in lines),
+                            label)
+
+    def test_the_screen_gets_the_same_lines_and_stderr_gets_the_path(self):
+        done = self.run_script("--", "echo", "hello")
+        out = done.stdout.decode()
+        self.assertIn("hello\n", out)
+        self.assertIn(FINISHED, out)
+        path = done.stderr.decode().strip()
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(os.path.realpath(path),
+                         os.path.realpath(os.path.join(self.cap, "latest")))
+
+    def test_stdout_and_stderr_keep_their_order(self):
+        self.run_script(
+            "--", "sh", "-c", "echo one; echo two >&2; echo three")
+        lines = self.latest().splitlines()
+        self.assertEqual(lines[lines.index("one"):][:3],
+                         ["one", "two", "three"])
+
+    def test_colour_is_left_out_of_the_file(self):
+        self.run_script("--", "printf", r"\033[31mred\033[0m\n")
+        self.assertIn("\nred\n", self.latest())
+        self.assertNotIn("\x1b", self.latest())
+
+    def test_a_command_in_a_pipe_sees_no_terminal(self):
+        self.run_script("--", "sh", "-c", "[ -t 1 ] && echo tty || echo pipe")
+        self.assertIn("\npipe\n", self.latest())
+
+    def test_the_file_is_named_for_the_time_and_the_command(self):
+        self.run_script("--", "echo", "hi")
+        names = [name for name in self.files() if name != "latest"]
+        self.assertEqual(len(names), 1)
+        self.assertRegex(names[0], r"^\d{8}-\d{6}-echo-hi\.log$")
+
+    def test_two_runs_in_one_second_get_two_files(self):
+        self.run_script("--", "true")
+        self.run_script("--", "true")
+        names = [name for name in self.files() if name != "latest"]
+        self.assertEqual(len(names), 2)
+
+    def test_latest_points_at_the_newest_file(self):
+        self.run_script("--", "echo", "first")
+        self.run_script("--", "echo", "second")
+        self.assertIn("\nsecond\n", self.latest())
+
+    def test_a_directory_it_creates_is_private_and_so_is_the_file(self):
+        self.run_script("--", "true")
+        mode = stat.S_IMODE(os.stat(self.cap).st_mode)
+        self.assertEqual(mode, 0o700)
+        name = [n for n in self.files() if n != "latest"][0]
+        mode = stat.S_IMODE(os.stat(os.path.join(self.cap, name)).st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_exit_statuses(self):
+        self.assertEqual(self.run_script("--", "true").returncode, 0)
+        self.assertEqual(
+            self.run_script("--", "sh", "-c", "exit 42").returncode, 42)
+
+    def test_a_missing_command_is_127_and_is_recorded(self):
+        done = self.run_script("--", "no-such-command-here")
+        self.assertEqual(done.returncode, 127)
+        self.assertIn("no-such-command-here", self.latest())
+        self.assertIn("# exit: 127", self.latest())
+
+    def test_a_command_killed_by_a_signal_reports_it(self):
+        done = self.run_script("--", "sh", "-c", "kill -TERM $$")
+        self.assertEqual(done.returncode, 143)
+        self.assertIn("# exit: 143 (killed by signal 15, SIGTERM)",
+                      self.latest())
+
+    def test_secrets_are_scrubbed_unless_raw(self):
+        self.run_script("--", "echo", "password=hunter22")
+        self.assertNotIn("hunter22", self.latest())
+        self.assertIn("\npassword=<REDACTED>\n", self.latest())
+        self.assertIn("# command: echo password=<REDACTED>", self.latest())
+        self.run_script("--raw", "--", "echo", "password=hunter22")
+        self.assertIn("\npassword=hunter22\n", self.latest())
+
+    def test_long_output_is_cut_in_the_middle_and_still_finishes(self):
+        self.run_script(
+            "--", "seq", "1", "400",
+            AGENT_CAPTURE_HEAD_BYTES="200", AGENT_CAPTURE_TAIL_BYTES="100")
+        text = self.latest()
+        self.assertIn("\n1\n", text)
+        self.assertIn("\n400\n", text)
+        self.assertNotIn("\n200\n", text)
+        self.assertIn("bytes omitted", text)
+        self.assertLess(text.index("400\n"), text.index(FINISHED))
+        self.assertLess(len(text), 1500)
+
+    def test_the_header_has_the_git_state(self):
+        repo = os.path.join(self.tmp, "repo")
+        os.makedirs(repo)
+        git = ["git", "-c", "user.name=T", "-c", "user.email=t@example.com"]
+        subprocess.run(git + ["init", "-q", "-b", "trunk"], cwd=repo,
+                       check=True, env=self.env())
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"],
+                       cwd=repo, check=True, env=self.env())
+        self.run_script("--", "true", cwd=repo)
+        self.assertRegex(self.latest(), r"# git: trunk @ [0-9a-f]+\n")
+        open(os.path.join(repo, "new"), "w").close()
+        self.run_script("--", "true", cwd=repo)
+        self.assertRegex(self.latest(), r"# git: trunk @ [0-9a-f]+ \(dirty\)")
+
+    def test_no_git_line_outside_a_repository(self):
+        self.run_script("--", "true", cwd=self.tmp)
+        self.assertNotIn("# git:", self.latest())
+
+
+class StdinTests(ScriptTestCase):
+    def test_piped_input_is_captured_and_the_status_is_zero(self):
+        done = self.run_script(stdin=b"from a pipe\n")
+        self.assertEqual(done.returncode, 0)
+        text = self.latest()
+        self.assertIn("# command: (stdin)", text)
+        self.assertIn("\nfrom a pipe\n", text)
+        self.assertIn("# exit: n/a (read from stdin)", text)
+        self.assertIn("from a pipe", done.stdout.decode())
+        names = [name for name in self.files() if name != "latest"]
+        self.assertRegex(names[0], r"-stdin\.log$")
+
+    def test_a_dash_dash_with_no_command_is_a_usage_error(self):
+        done = self.run_script("--")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("no command after --", done.stderr.decode())
+        self.assertFalse(os.path.exists(self.cap))
+
+
+class QuietTests(ScriptTestCase):
+    def test_quiet_prints_only_the_path_on_stderr(self):
+        done = self.run_script("-q", "--", "sh", "-c", "echo noisy; exit 5")
+        self.assertEqual(done.returncode, 5)
+        self.assertEqual(done.stdout, b"")
+        path = done.stderr.decode().strip()
+        self.assertEqual(path.count("\n"), 0)
+        with open(path) as fh:
+            self.assertIn("\nnoisy\n", fh.read())
+
+
+#------------------------------------------------------------------------------
+# Where the file goes
+#------------------------------------------------------------------------------
+class PlaceTests(ScriptTestCase):
+    def place(self, *args, **extra):
+        done = self.run_script(*args, "--", "true", **extra)
+        return os.path.dirname(done.stderr.decode().strip())
+
+    def test_the_default_is_under_the_home_directory(self):
+        where = self.place(AGENT_CAPTURE_DIR=None)
+        self.assertEqual(where, os.path.join(
+            self.home, ".local", "state", "agent-capture"))
+
+    def test_xdg_state_home_comes_before_the_default(self):
+        xdg = os.path.join(self.tmp, "xdg")
+        where = self.place(AGENT_CAPTURE_DIR=None, XDG_STATE_HOME=xdg)
+        self.assertEqual(where, os.path.join(xdg, "agent-capture"))
+
+    def test_the_environment_variable_is_the_directory_itself(self):
+        self.assertEqual(self.place(), self.cap)
+
+    def test_the_dir_option_beats_the_environment(self):
+        other = os.path.join(self.tmp, "other")
+        self.assertEqual(self.place("--dir", other), other)
+        self.assertTrue(os.path.islink(os.path.join(other, "latest")))
+
+    def test_a_relative_dir_is_relative_to_where_it_runs(self):
+        self.assertEqual(self.place("--dir", "rel"),
+                         os.path.join(os.path.realpath(self.work), "rel"))
+
+
+class FileArgumentTests(ScriptTestCase):
+    def test_a_relative_file_and_its_missing_parents(self):
+        self.run_script("sub/deeper/out.log", "--", "echo", "hi")
+        path = os.path.join(self.work, "sub", "deeper", "out.log")
+        with open(path) as fh:
+            self.assertIn("\nhi\n", fh.read())
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_an_absolute_file_ignores_every_directory_setting(self):
+        path = os.path.join(self.tmp, "elsewhere.log")
+        done = self.run_script(
+            "--dir", os.path.join(self.tmp, "d"), path, "--", "true")
+        self.assertEqual(done.stderr.decode().strip(), path)
+        self.assertTrue(os.path.isfile(path))
+        self.assertFalse(os.path.exists(self.cap))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "d")))
+
+    def test_an_earlier_capture_is_overwritten(self):
+        path = os.path.join(self.work, "out.log")
+        self.run_script("out.log", "--", "echo", "first")
+        self.run_script("out.log", "--", "echo", "second")
+        with open(path) as fh:
+            text = fh.read()
+        self.assertIn("\nsecond\n", text)
+        self.assertNotIn("first\n", text.replace("# command: echo first", ""))
+
+    def test_a_file_that_is_not_a_capture_is_refused(self):
+        path = os.path.join(self.work, "main.py")
+        with open(path, "w") as fh:
+            fh.write("print('mine')\n")
+        done = self.run_script("main.py", "--", "echo", "x")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("not an earlier capture", done.stderr.decode())
+        with open(path) as fh:
+            self.assertEqual(fh.read(), "print('mine')\n")
+
+    def test_force_overwrites_a_file_that_is_not_a_capture(self):
+        path = os.path.join(self.work, "main.py")
+        with open(path, "w") as fh:
+            fh.write("print('mine')\n")
+        done = self.run_script("--force", "main.py", "--", "echo", "x")
+        self.assertEqual(done.returncode, 0)
+        with open(path) as fh:
+            self.assertTrue(fh.read().startswith("# agent-capture\n"))
+
+    def test_a_directory_is_refused(self):
+        done = self.run_script(self.work, "--", "true")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("is a directory", done.stderr.decode())
+
+    def test_stdin_can_go_to_a_file_too(self):
+        self.run_script("in.log", stdin=b"piped\n")
+        with open(os.path.join(self.work, "in.log")) as fh:
+            self.assertIn("\npiped\n", fh.read())
+
+    def test_two_words_before_the_dashes_are_a_usage_error(self):
+        done = self.run_script("make", "test")
+        self.assertEqual(done.returncode, 2)
+
+
+class PruneTests(ScriptTestCase):
+    def age(self, name, days):
+        path = os.path.join(self.cap, name)
+        old = time.time() - days * 86400
+        os.utime(path, (old, old))
+
+    def seed(self):
+        os.makedirs(self.cap)
+        for name in ("20200101-000000-old.log", "notes.txt",
+                     "20200101-000000-old.txt"):
+            with open(os.path.join(self.cap, name), "w") as fh:
+                fh.write("x")
+            self.age(name, 30)
+
+    def test_old_captures_are_removed_and_nothing_else(self):
+        self.seed()
+        self.run_script("--", "true")
+        names = self.files()
+        self.assertNotIn("20200101-000000-old.log", names)
+        self.assertIn("notes.txt", names)
+        self.assertIn("20200101-000000-old.txt", names)
+
+    def test_recent_captures_are_kept(self):
+        self.seed()
+        with open(os.path.join(self.cap, "20200101-000000-new.log"),
+                  "w") as fh:
+            fh.write("x")
+        self.age("20200101-000000-new.log", 1)
+        self.run_script("--", "true")
+        self.assertIn("20200101-000000-new.log", self.files())
+
+    def test_nothing_is_pruned_in_a_dir_given_with_dir(self):
+        self.seed()
+        self.run_script("--dir", self.cap, "--", "true")
+        self.assertIn("20200101-000000-old.log", self.files())
+
+    def test_nothing_is_pruned_when_a_file_is_named(self):
+        self.seed()
+        self.run_script("out.log", "--", "true")
+        self.assertIn("20200101-000000-old.log", self.files())
+
+
+class FollowTests(ScriptTestCase):
+    def test_the_file_grows_while_the_command_runs(self):
+        path = os.path.join(self.work, "live.log")
+        proc = subprocess.Popen(
+            [SCRIPT, "--no-copy", "-q", "live.log", "--", "sh", "-c",
+             "echo first; sleep 3; echo second"],
+            cwd=self.work, env=self.env(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE)
+        try:
+            deadline = time.time() + 2.5
+            seen = ""
+            while time.time() < deadline and "first" not in seen:
+                time.sleep(0.05)
+                if os.path.exists(path):
+                    with open(path) as fh:
+                        seen = fh.read()
+            self.assertIn("\nfirst\n", seen)
+            self.assertNotIn("\nsecond\n", seen)
+            self.assertNotIn(FINISHED, seen)
+            self.assertIsNone(proc.poll())
+        finally:
+            proc.communicate(timeout=30)
+        with open(path) as fh:
+            final = fh.read()
+        self.assertIn("\nsecond\n", final)
+        self.assertIn(FINISHED, final)
+
+
+#------------------------------------------------------------------------------
+# A terminal
+#------------------------------------------------------------------------------
+class PtyTests(ScriptTestCase):
+    def run_in_pty(self, *args, typed=None, stdin_tty=False, **extra):
+        """Run with stdout (and maybe stdin) on a pseudo-terminal.  Returns
+        (status, what the terminal showed)."""
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [SCRIPT, "--no-copy"] + list(args), cwd=self.work,
+            env=self.env(**extra), stdout=slave, stderr=slave,
+            stdin=slave if stdin_tty else subprocess.DEVNULL)
+        os.close(slave)
+        shown = b""
+        deadline = time.time() + 20
+        sent = typed is None
+        try:
+            while time.time() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if not sent:
+                    time.sleep(0.5)
+                    os.write(master, typed)
+                    sent = True
+                if master in ready:
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    shown += data
+                elif proc.poll() is not None:
+                    break
+            status = proc.wait(timeout=10)
+        finally:
+            os.close(master)
+        return status, shown.decode(errors="replace")
+
+    def test_the_command_keeps_its_colour_on_screen_but_not_in_the_file(self):
+        script = ('if [ -t 1 ]; then printf "\\033[31mred\\033[0m\\n"; '
+                  'else echo plain; fi')
+        status, shown = self.run_in_pty("--", "sh", "-c", script)
+        self.assertEqual(status, 0)
+        self.assertIn("\x1b[31mred", shown)
+        self.assertIn("\nred\n", self.latest())
+        self.assertNotIn("\x1b", self.latest())
+
+    def test_the_header_and_footer_are_coloured_on_screen_only(self):
+        _, shown = self.run_in_pty("--", "true")
+        self.assertIn("\x1b[36m# agent-capture", shown)
+        self.assertIn("\x1b[32m" + FINISHED, shown)
+        self.assertNotIn("\x1b", self.latest())
+
+    def test_a_failing_command_gets_a_red_footer(self):
+        status, shown = self.run_in_pty("--", "sh", "-c", "exit 4")
+        self.assertEqual(status, 4)
+        self.assertIn("\x1b[31m" + FINISHED, shown)
+
+    def test_no_colour_when_no_color_is_set(self):
+        _, shown = self.run_in_pty("--", "true", NO_COLOR="1")
+        self.assertNotIn("\x1b[36m", shown)
+        self.assertIn("# agent-capture", shown)
+
+    def test_the_path_is_the_last_thing_shown(self):
+        _, shown = self.run_in_pty("--", "echo", "hi")
+        last = shown.strip().splitlines()[-1].strip()
+        self.assertTrue(last.startswith(self.cap), last)
+        self.assertTrue(last.endswith("-echo-hi.log"), last)
+
+    def test_keystrokes_reach_the_command(self):
+        status, _ = self.run_in_pty(
+            "--", "sh", "-c", 'read answer; echo "got:$answer"',
+            typed=b"hello\n", stdin_tty=True)
+        self.assertEqual(status, 0)
+        self.assertIn("got:hello", self.latest())
+
+    def test_without_a_command_and_with_a_terminal_for_stdin_it_is_an_error(
+            self):
+        status, shown = self.run_in_pty(stdin_tty=True)
+        self.assertEqual(status, 2)
+        self.assertIn("stdin is a terminal", shown)
+
+    def test_a_missing_command_is_127_under_a_terminal_too(self):
+        status, _ = self.run_in_pty("--", "no-such-command-here")
+        self.assertEqual(status, 127)
+        self.assertIn("# exit: 127", self.latest())
+
+
+if __name__ == "__main__":
+    unittest.main()

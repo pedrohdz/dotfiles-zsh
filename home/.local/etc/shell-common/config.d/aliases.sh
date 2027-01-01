@@ -22,6 +22,7 @@ alias la='ls -laF'
 alias l='ls -CF'
 alias g='grep -sIr'
 alias nz='nix-zsh'
+alias acap='agent-capture'
 
 alias qs="date +%Y%m%d"
 alias qsl="date +%Y%m%d_%H%M"
