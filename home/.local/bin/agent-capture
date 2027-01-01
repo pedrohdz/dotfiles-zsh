@@ -5,12 +5,14 @@
     some-command 2>&1 | agent-capture [OPTIONS] [FILE]
 
 The file is plain text, written as the output arrives so it can be followed
-with `tail -F`: a header (command, directory, git state, host), the output
-(stdout and stderr in order, colour codes removed, progress lines collapsed,
-secrets scrubbed), then a footer that starts with a fixed "finished" line and
-holds the times, CPU use and exit status.  No footer means the run is not
-over.  The terminal sees the same output live, in colour: the command runs
-under a pseudo-terminal when stdout is a terminal.
+with `tail -F`: a header (command, directory, git state, host) ending in a
+"start" line, the output (stdout and stderr in order, colour codes removed,
+progress lines collapsed, secrets scrubbed), then a footer that starts with a
+fixed "finished" line and holds the times, CPU use and exit status.  No
+footer means the run is not over.  The terminal sees the same output live,
+with the header and footer in colour (keys cyan, values green, values
+aligned): the command runs under a pseudo-terminal when stdout is a
+terminal.
 
 Where the file goes, highest first: FILE; --dir; $AGENT_CAPTURE_DIR;
 $XDG_STATE_HOME/agent-capture; ~/.local/state/agent-capture.  A directory
@@ -52,7 +54,7 @@ import tty
 PROG = "agent-capture"
 MARKER = "# agent-capture"
 FINISHED = "# ---- agent-capture: finished ----"
-RULE = "# " + "-" * 60
+START = "# ---- agent-capture: start ----"
 NAME_RE = re.compile(r"^\d{8}-\d{6}-.*\.log$")
 
 
@@ -289,37 +291,53 @@ def git_state(cwd):
     return "%s @ %s%s" % (branch, commit, dirty)
 
 
-def header_lines(cmd):
+# The header and the footer are lists of entries: a string is a separator
+# line, a (key, value) pair is a "# key:  value" line.  The values line up in
+# one column, across both, so they are easy to scan.
+KEY_WIDTH = 10  # room for "duration:" and a space
+
+
+def field(key, value):
+    """The key and its padding, and the value, of one line."""
+    return "# " + (key + ":").ljust(KEY_WIDTH), value
+
+
+def plain_lines(entries):
+    return ["".join(field(*entry)) if isinstance(entry, tuple) else entry
+            for entry in entries]
+
+
+def header_entries(cmd):
     cwd = os.getcwd()
-    lines = [MARKER,
-             "# command: " + (shlex.join(cmd) if cmd else "(stdin)"),
-             "# cwd: " + cwd]
+    entries = [MARKER,
+               ("command", shlex.join(cmd) if cmd else "(stdin)"),
+               ("cwd", cwd)]
     git = git_state(cwd)
     if git:
-        lines.append("# git: " + git)
-    lines += ["# host: " + socket.gethostname(), RULE]
-    return lines
+        entries.append(("git", git))
+    entries += [("host", socket.gethostname()), START]
+    return entries
 
 
 def stamp(moment):
     return moment.astimezone().isoformat(timespec="seconds")
 
 
-def footer_lines(started, ended, cpu, code, signum, has_status):
-    lines = [FINISHED,
-             "# started: " + stamp(started),
-             "# ended: " + stamp(ended),
-             "# duration: %.2fs" % (ended - started).total_seconds()]
+def footer_entries(started, ended, cpu, code, signum, has_status):
+    entries = [FINISHED,
+               ("started", stamp(started)),
+               ("ended", stamp(ended)),
+               ("duration", "%.2fs" % (ended - started).total_seconds())]
     if cpu:
-        lines.append("# cpu: user %.2fs, system %.2fs" % cpu)
+        entries.append(("cpu", "user %.2fs, system %.2fs" % cpu))
     if not has_status:
-        lines.append("# exit: n/a (read from stdin)")
+        entries.append(("exit", "n/a (read from stdin)"))
     elif signum:
-        lines.append("# exit: %d (killed by signal %d, %s)" % (
-            code, signum, signal.Signals(signum).name))
+        entries.append(("exit", "%d (killed by signal %d, %s)" % (
+            code, signum, signal.Signals(signum).name)))
     else:
-        lines.append("# exit: %d" % code)
-    return lines
+        entries.append(("exit", "%d" % code))
+    return entries
 
 
 class Screen:
@@ -339,13 +357,22 @@ class Screen:
         except BrokenPipeError:
             self.quiet = True
 
-    def lines(self, lines, style):
+    def paint(self, code, text):
+        return "\x1b[%sm%s\x1b[0m" % (code, text) if self.color else text
+
+    def entries(self, entries):
+        """The header or footer: separators and keys in cyan, values in
+        green."""
         if self.quiet:
             return
-        codes = {"head": "\x1b[36m", "ok": "\x1b[32m", "bad": "\x1b[31m"}
-        start, end = (codes[style], "\x1b[0m") if self.color else ("", "")
-        text = "".join("%s%s%s\n" % (start, line, end) for line in lines)
-        self.data(text.encode())
+        lines = []
+        for entry in entries:
+            if isinstance(entry, tuple):
+                key, value = field(*entry)
+                lines.append(self.paint("36", key) + self.paint("32", value))
+            else:
+                lines.append(self.paint("36", entry))
+        self.data(("\n".join(lines) + "\n").encode())
 
 
 #------------------------------------------------------------------------------
@@ -516,13 +543,14 @@ def main(argv=None):
                       env_int("AGENT_CAPTURE_TAIL_BYTES", 50000))
     screen = Screen(args.quiet)
 
-    head = header_lines(cmd)
+    head = header_entries(cmd)
     if not args.raw:  # the command line can hold a secret too
         scrubber = Scrubber()
-        head = [scrubber.line(line) or line for line in head]
-    fh.write(("\n".join(head) + "\n").encode())
+        head = [(entry[0], scrubber.line(entry[1]) or entry[1])
+                if isinstance(entry, tuple) else entry for entry in head]
+    fh.write(("\n".join(plain_lines(head)) + "\n").encode())
     fh.flush()
-    screen.lines(head, "head")
+    screen.entries(head)
 
     def emit(data):
         capture.feed(data)
@@ -543,10 +571,10 @@ def main(argv=None):
     cpu_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = (cpu_after.ru_utime - cpu_before.ru_utime,
            cpu_after.ru_stime - cpu_before.ru_stime) if cmd else None
-    foot = footer_lines(started, ended, cpu, code, signum, cmd is not None)
-    fh.write(("\n".join(foot) + "\n").encode())
+    foot = footer_entries(started, ended, cpu, code, signum, cmd is not None)
+    fh.write(("\n".join(plain_lines(foot)) + "\n").encode())
     fh.close()
-    screen.lines(foot, "ok" if code == 0 else "bad")
+    screen.entries(foot)
 
     sys.stderr.write(path + "\n")
     if not args.quiet:
