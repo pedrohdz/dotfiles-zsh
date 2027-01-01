@@ -353,11 +353,42 @@ class CaptureTests(unittest.TestCase):
         text, _ = self.capture([data], clean=False)
         self.assertEqual(text, data.decode())
 
-    def test_hidden_texts(self):
-        self.assertEqual(ac.hidden_texts("a\rb\rc"), ["a", "b"])
-        self.assertEqual(ac.hidden_texts("\x1b]0;title\x07text"), ["0;title"])
-        self.assertEqual(ac.hidden_texts("plain line"), [])
-        self.assertEqual(ac.hidden_texts("crlf line\r"), [])
+    def test_views_of_a_line(self):
+        self.assertEqual(ac.views_of("a\rb\rc"), ["a", "b", "c"])
+        self.assertEqual(ac.views_of("\x1b]0;title\x07text"),
+                         ["0;title", "text"])
+        self.assertEqual(ac.views_of("plain line"), ["plain line"])
+        self.assertEqual(ac.views_of("crlf line\r"), ["crlf line"])
+        self.assertEqual(ac.views_of("pass\x07word=x\rdone"),
+                         ["password=x", "done"])
+
+    def test_raw_checks_the_dropped_updates_cleaned_of_control_codes(self):
+        text, _ = self.capture([b"pass\x07word=hunter22\rcompleted\n"],
+                               clean=False)
+        self.assertEqual(text, "completed\n")
+
+    def test_a_private_key_that_begins_in_a_dropped_update_is_still_dropped(
+            self):
+        begin = "-----BEGIN " + "PRIVATE KEY-----"
+        end = "-----END " + "PRIVATE KEY-----"
+        data = ("%s\rcompleted\nMIIEvQIBADANBgkq\nSECRETBODY\n%s\nafter\n"
+                % (begin, end)).encode()
+        # The overwritten BEGIN line is shown as a marker only with --raw,
+        # which keeps overwritten text; either way the key body is gone.
+        for options, expected in (
+                ({}, "after\n"),
+                ({"clean": False}, "<PRIVATE KEY REDACTED>\nafter\n")):
+            with self.subTest(options=options):
+                text, _ = self.capture([data], **options)
+                self.assertEqual(text, expected)
+                self.assertNotIn("SECRETBODY", text)
+
+    def test_a_long_run_of_every_kind_of_fragment_keeps_no_secret(self):
+        data = (b"\x1b]8;;https://u:hunter22@example.com/\x1b\\x\x1b]8;;"
+                b"\x1b\\\rpass\x07word=hunter22\rtoken: hunter22\rdone\n")
+        text, _ = self.capture([data], clean=False)
+        self.assertNotIn("hunter22", text)
+        self.assertEqual(text, "done\n")
 
     def test_raw_still_drops_private_key_blocks(self):
         begin = "-----BEGIN " + "PRIVATE KEY-----"
@@ -831,6 +862,13 @@ class PruneTests(ScriptTestCase):
         self.run_script("--", "true")
         self.assertIn("20200101-000000-backup.log", self.files())
 
+    def test_a_capture_that_was_cut_short_before_its_header_is_pruned(self):
+        os.makedirs(self.cap)
+        self.put("20200101-000000-early.log",
+                 "# agent-capture\n# ---- agent-capture: finished ----\n", 30)
+        self.run_script("--", "true")
+        self.assertNotIn("20200101-000000-early.log", self.files())
+
     def test_recent_captures_are_kept(self):
         self.seed()
         self.put("20200101-000000-new.log", "# agent-capture\n", 1)
@@ -1004,8 +1042,12 @@ class FooterAlwaysTests(ScriptTestCase):
         with open(path) as fh:
             text = fh.read()
         self.assertIn(FINISHED, text)
+        self.assertTrue(text.startswith("# agent-capture\n"))
         self.assertEqual(fields(text)["exit"],
                          "143 (interrupted by signal 15, SIGTERM)")
+        # It is still one of ours: the same FILE can be used again.
+        again = self.run_script("early.log", "--", "true")
+        self.assertEqual(again.returncode, 0, again.stderr)
 
     def test_an_interrupt_outside_a_run_still_closes_the_file(self):
         path = os.path.join(self.work, "int.log")
@@ -1193,6 +1235,7 @@ class FollowTests(ScriptTestCase):
                 if os.path.exists(path):
                     with open(path) as fh:
                         seen = fh.read()
+            self.assertTrue(seen.startswith("# agent-capture\n"))
             self.assertIn("\nfirst\n", seen)
             self.assertNotIn("\nsecond\n", seen)
             self.assertNotIn(FINISHED, seen)
