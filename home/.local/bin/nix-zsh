@@ -1,0 +1,67 @@
+#! /usr/bin/env bash
+
+set -o errexit
+set -o pipefail
+set -o nounset
+
+# Start zsh inside the nix-shell of the project you are in: the nearest
+# shell.nix (or default.nix) from the current directory upward.  Plain
+# `nix-shell` only looks in the current directory and starts bash.  You stay
+# in the directory you ran it from.  Extra arguments go to nix-shell.  It
+# will not nest: inside a nix-shell it stops.
+
+
+#------------------------------------------------------------------------------
+# Helper functions
+#------------------------------------------------------------------------------
+fatal() {
+  echo "FATAL - $*" >&2
+  exit 1
+}
+
+usage() {
+  cat << EOF
+Usage: ${0##*/} [nix-shell arguments]
+
+Start zsh in the nix-shell of the nearest shell.nix (or default.nix), from
+the current directory upward.
+EOF
+}
+
+# find_nix_file: print the nearest shell.nix or default.nix, looking in the
+# current directory first (shell.nix before default.nix), then each parent.
+find_nix_file() {
+  local _dir=$PWD
+  while true; do
+    if [[ -f $_dir/shell.nix ]]; then
+      echo "$_dir/shell.nix"
+      return 0
+    fi
+    if [[ -f $_dir/default.nix ]]; then
+      echo "$_dir/default.nix"
+      return 0
+    fi
+    if [[ $_dir == / ]]; then
+      return 1
+    fi
+    _dir=${_dir%/*}
+    _dir=${_dir:-/}
+  done
+}
+
+
+#------------------------------------------------------------------------------
+# Main
+#------------------------------------------------------------------------------
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+
+[[ -z ${IN_NIX_SHELL:-} ]] \
+  || fatal "Already in a nix-shell (IN_NIX_SHELL=$IN_NIX_SHELL)."
+
+NIX_FILE=$(find_nix_file) \
+  || fatal "No shell.nix or default.nix in $PWD or above."
+
+echo ":: nix-shell $NIX_FILE" >&2
+exec nix-shell "$NIX_FILE" "$@" --run zsh
