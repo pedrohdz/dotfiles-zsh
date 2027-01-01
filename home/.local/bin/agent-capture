@@ -160,23 +160,20 @@ def scrub_arg(arg):
 OSC_RE = re.compile(r"\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)")
 
 
-def scrub_text(text):
-    """`text` with the secrets that match the patterns (one line, no state)."""
-    for pattern, replacement in PATTERNS:
-        text = pattern.sub(replacement, text)
-    return text
-
-
-def hidden_texts(raw_line):
-    """What cleaning throws away from a line but --raw would keep verbatim:
-    the earlier updates of a progress line (before a \\r), and what is
-    inside an escape sequence, such as the address of a link."""
-    found = []
-    if "\r" in raw_line.rstrip("\r"):
-        updates = ANSI_RE.sub("", raw_line).rstrip("\r").split("\r")
-        found.extend(update for update in updates[:-1] if update)
-    found.extend(match.group(1) for match in OSC_RE.finditer(raw_line))
-    return found
+def views_of(raw_line):
+    """Every text in a line that cleaning reads, in order, ending with the
+    cleaned line itself: each \\r-separated update (an earlier update is
+    dropped by cleaning, but --raw would keep it) and, before each, what is
+    inside its escape sequences, such as the address of a link.  All of them
+    are cleaned of escape and control codes, which can split a secret."""
+    body = raw_line.rstrip("\r")
+    if "\r" not in body and "\x1b]" not in raw_line:
+        return [clean_line(raw_line)]
+    views = []
+    for update in body.split("\r"):
+        views.extend(clean_line(inside) for inside in OSC_RE.findall(update))
+        views.append(clean_line(update))
+    return views
 
 
 class Scrubber:
@@ -264,7 +261,13 @@ class Capture:
             view = ANSI_RE.sub("", self.pending)
             body = view.rstrip("\r")
             if "\r" in body:
-                self.pending = body.rsplit("\r", 1)[1] + view[len(body):]
+                *dropped, last = body.split("\r")
+                if self.scrubber:
+                    # Dropped, but not unseen: a private key block can begin
+                    # in an update that is overwritten.
+                    for update in dropped:
+                        self.scrubber.line(clean_line(update))
+                self.pending = last + view[len(body):]
                 self.line_start, self.cut = "", 0
         limit = self.line_chars
         if self.line_start or len(self.pending) > 2 * limit:
@@ -295,17 +298,18 @@ class Capture:
         line = cleaned if self.clean else raw_line
         if self.scrubber:
             # Always scrub the cleaned text: escape codes can split a secret
-            # so the patterns miss it.  With --raw, what cleaning would drop
-            # (earlier progress updates, the inside of escape sequences) is
-            # checked too.  When anything was found, the line is written
-            # cleaned and scrubbed, even with --raw.
-            scrubbed = self.scrubber.line(cleaned)
-            if scrubbed is None:
-                return
-            if scrubbed != cleaned or (not self.clean and any(
-                    scrub_text(text) != text
-                    for text in hidden_texts(raw_line))):
-                line = scrubbed
+            # so the patterns miss it.  What cleaning drops (earlier progress
+            # updates, the inside of escape sequences) goes through the same
+            # scrubber, in order, so that it also sees a private key block
+            # that begins there.  When anything was found, the line is
+            # written cleaned and scrubbed, even with --raw.
+            views = views_of(raw_line)
+            results = [self.scrubber.line(view) for view in views]
+            kept = [result for result in results if result is not None]
+            if not kept:
+                return  # the whole line is inside a private key block
+            if any(result != view for result, view in zip(results, views)):
+                line = kept[-1]
         line = CUT_RE.sub(
             lambda found: " ... %s characters omitted ... " % found.group(1),
             line)
@@ -394,7 +398,7 @@ def open_capture(args, cmd):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         os.fchmod(fd, 0o600)  # the mode above only applies to a new file
-        return os.fdopen(fd, "wb"), path, None
+        return with_marker(os.fdopen(fd, "wb")), path, None
     directory, explicit = state_dir(args)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     if not explicit:
@@ -408,8 +412,17 @@ def open_capture(args, cmd):
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             continue
-        return os.fdopen(fd, "wb"), path, directory
+        return with_marker(os.fdopen(fd, "wb")), path, directory
     fatal("cannot pick a file name in %s" % directory)
+
+
+def with_marker(fh):
+    """The file, with its first line already written.  That line is what
+    makes it a capture (for overwriting and pruning), so it goes in before
+    anything slow or interruptible, such as the git state for the header."""
+    fh.write((MARKER + "\n").encode())
+    fh.flush()
+    return fh
 
 
 def point_latest(directory, path):
@@ -931,7 +944,8 @@ def capture_run(args, cmd, fh, path, directory, watch):
             head = [(entry[0], entry[1] if entry[0] == "command"
                      else scrubber.line(entry[1]) or entry[1])
                     if isinstance(entry, tuple) else entry for entry in head]
-        fh.write(("\n".join(plain_lines(head)) + "\n").encode())
+        # The marker line is in the file already.
+        fh.write(("\n".join(plain_lines(head[1:])) + "\n").encode())
         fh.flush()
         screen.entries(head)
         started = datetime.datetime.now().astimezone()
