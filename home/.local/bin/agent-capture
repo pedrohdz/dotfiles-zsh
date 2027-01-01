@@ -85,6 +85,13 @@ def clean_line(line):
     return CTRL_RE.sub("", line)
 
 
+# Marks, inside a long line, where the middle was cut.  It has no whitespace,
+# so the scrubber sees a secret value run through the cut and redacts all of
+# it, and it is turned into a readable note afterwards.
+CUT = "\ue000"
+CUT_RE = re.compile(CUT + r"(\d+)" + CUT)
+EDGE = 256  # the most of a partial token dropped where the tail starts
+
 KEY_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 KEY_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 KEY_WORDS = (r"pass(?:word|wd|phrase)|secret|token|api[_-]?key|authorization"
@@ -102,6 +109,22 @@ PATTERNS = [
                 r"([\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|\S+)"),
      r"\1\2<REDACTED>"),
 ]
+
+
+KEY_ASSIGN_RE = re.compile(
+    r"(?i)^([\w.-]*(?:" + KEY_WORDS + r")[\w.-]*[\"']?\s*[:=]\s*)(.+)$",
+    re.DOTALL)
+
+
+def scrub_arg(arg):
+    """One argument of the command line, scrubbed inside its own boundaries:
+    in a `KEY=value` argument the whole value goes, spaces and all.  The
+    shell quoting that joins the arguments would otherwise hide where a
+    value ends."""
+    match = KEY_ASSIGN_RE.match(arg)
+    if match:
+        return match.group(1) + "<REDACTED>"
+    return Scrubber().line(arg)
 
 
 class Scrubber:
@@ -180,7 +203,7 @@ class Capture:
 
     def _absorb(self, text):
         """Add text to the unfinished line, and keep that line bounded."""
-        self.pending += text
+        self.pending += text.replace(CUT, "")
         if "\r" in self.pending:
             # A progress line: only its last update counts, so what came
             # before (even what was cut from it) is dropped now.
@@ -199,9 +222,17 @@ class Capture:
                 self.pending = self.pending[-limit:]
 
     def _take(self):
-        """The unfinished line, now finished; starts the next one."""
-        gap = " ... %d characters omitted ... " % self.cut if self.cut else ""
-        line = self.line_start + gap + self.pending
+        """The unfinished line, now finished; starts the next one.  When the
+        middle was cut, a mark stands in for it.  Where the tail starts, a
+        secret whose name was in the cut part would show its last characters,
+        so the tail loses its first, partial token (up to EDGE characters)."""
+        line = self.line_start + self.pending
+        if self.cut:
+            tail, cut = self.pending, self.cut
+            if self.scrubber:
+                dropped = re.match(r"\S*", tail[:EDGE]).end()
+                tail, cut = tail[dropped:], cut + dropped
+            line = self.line_start + CUT + str(cut) + CUT + tail
         self.line_start, self.pending, self.cut = "", "", 0
         return line
 
@@ -211,6 +242,9 @@ class Capture:
             line = self.scrubber.line(line)
             if line is None:
                 return
+        line = CUT_RE.sub(
+            lambda found: " ... %s characters omitted ... " % found.group(1),
+            line)
         data = (line + "\n").encode("utf-8", errors="replace")
         if not self.overflow:
             room = self.head - self.written
@@ -464,17 +498,28 @@ def set_winsize(master):
 def run_pty(cmd, emit):
     """Run under a pseudo-terminal, so the command keeps its colours and
     keeps asking for input like it would in the terminal."""
+    own_stdin = None  # a stdin that is not the terminal stays the command's
+    if not sys.stdin.isatty():
+        try:
+            own_stdin = os.dup(sys.stdin.fileno())
+        except (OSError, ValueError):
+            pass
     pid, master = pty.fork()
     if pid == 0:
+        if own_stdin is not None:
+            os.dup2(own_stdin, 0)
+            os.close(own_stdin)
         try:
             os.execvp(cmd[0], cmd)
         except OSError as error:
             os.write(2, ("%s: %s: %s\n" % (
                 PROG, cmd[0], error.strerror)).encode())
             os._exit(126 if isinstance(error, PermissionError) else 127)
+    if own_stdin is not None:
+        os.close(own_stdin)
     set_winsize(master)
     signal.signal(signal.SIGWINCH, lambda *_: set_winsize(master))
-    for name in (signal.SIGTERM, signal.SIGHUP):
+    for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(name, lambda number, _: os.kill(pid, number))
     stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     saved = termios.tcgetattr(stdin_fd) if stdin_fd is not None else None
@@ -508,21 +553,28 @@ def run_pty(cmd, emit):
 def run_pipe(cmd, emit):
     """Run with stdout and stderr on one pipe: the command sees no terminal,
     so it leaves the colour out, as it would in any pipe."""
+    # Ctrl-C reaches the command too (same process group).  This process
+    # ignores it, with a handler that is not SIG_IGN so the command does not
+    # inherit an ignored signal, and keeps draining: whatever the command
+    # prints while it cleans up is captured, and it cannot block on a full
+    # pipe.
+    before = signal.signal(signal.SIGINT, lambda *_: None)
     try:
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    except OSError as error:
-        emit(("%s: %s: %s\n" % (PROG, cmd[0], error.strerror)).encode())
-        return (126 if isinstance(error, PermissionError) else 127), 0
-    try:
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        except OSError as error:
+            emit(("%s: %s: %s\n" % (PROG, cmd[0], error.strerror)).encode())
+            return (126 if isinstance(error, PermissionError) else 127), 0
         while True:
             data = os.read(proc.stdout.fileno(), 65536)
             if not data:
                 break
             emit(data)
-    except KeyboardInterrupt:
-        pass
-    proc.wait()
+        proc.wait()
+        proc.stdout.close()
+    finally:
+        signal.signal(signal.SIGINT, before)
     if proc.returncode < 0:
         return 128 - proc.returncode, -proc.returncode
     return proc.returncode, 0
@@ -611,10 +663,14 @@ def main(argv=None):
                       env_int("AGENT_CAPTURE_LINE_CHARS", 20000))
     screen = Screen(args.quiet)
 
-    head = header_entries(cmd)
-    if not args.raw:  # the command line can hold a secret too
+    shown = cmd
+    if cmd and not args.raw:  # the command line can hold a secret too
+        shown = [scrub_arg(arg) for arg in cmd]
+    head = header_entries(shown)
+    if not args.raw:
         scrubber = Scrubber()
-        head = [(entry[0], scrubber.line(entry[1]) or entry[1])
+        head = [(entry[0], entry[1] if entry[0] == "command"
+                 else scrubber.line(entry[1]) or entry[1])
                 if isinstance(entry, tuple) else entry for entry in head]
     fh.write(("\n".join(plain_lines(head)) + "\n").encode())
     fh.flush()

@@ -19,6 +19,7 @@ import pty
 import re
 import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -142,6 +143,22 @@ class ScrubberTests(unittest.TestCase):
                 self.assertEqual(self.scrub(text), text)
 
 
+class ScrubArgTests(unittest.TestCase):
+    def test_the_whole_value_of_an_assignment_goes_spaces_and_all(self):
+        self.assertEqual(ac.scrub_arg("DB_PASSWORD=alpha omega"),
+                         "DB_PASSWORD=<REDACTED>")
+        self.assertEqual(ac.scrub_arg("--password=a b c"),
+                         "--password=<REDACTED>")
+        self.assertEqual(ac.scrub_arg("api_key: 'x y'"),
+                         "api_key: <REDACTED>")
+
+    def test_other_arguments_get_the_usual_scrubbing(self):
+        self.assertEqual(ac.scrub_arg("https://u:pw@example.com/"),
+                         "https://<CREDS>@example.com/")
+        self.assertEqual(ac.scrub_arg("plain words here"), "plain words here")
+        self.assertEqual(ac.scrub_arg("author=Pedro H"), "author=Pedro H")
+
+
 class CaptureTests(unittest.TestCase):
     def capture(self, chunks, head=1000, tail=1000, raw=False):
         out = io.BytesIO()
@@ -187,17 +204,17 @@ class CaptureTests(unittest.TestCase):
 
     def test_an_endless_line_keeps_only_its_start_and_its_end(self):
         out = io.BytesIO()
-        cap = ac.Capture(out, False, 100000, 100000, line_chars=100)
+        cap = ac.Capture(out, False, 100000, 100000, line_chars=2000)
         for number in range(2000):
             cap.feed(b"x" * 1000)
-            self.assertLessEqual(len(cap.pending), 200 + 1000)
-            self.assertLessEqual(len(cap.line_start), 100)
+            self.assertLessEqual(len(cap.pending), 2 * 2000 + 1000)
+            self.assertLessEqual(len(cap.line_start), 2000)
         cap.feed(b"END\n")
         text = out.getvalue().decode()
-        self.assertTrue(text.startswith("x" * 100))
+        self.assertTrue(text.startswith("x" * 2000))
         self.assertIn("characters omitted", text)
         self.assertTrue(text.endswith("xxEND\n"))
-        self.assertLess(len(text), 400)
+        self.assertLess(len(text), 4500)
 
     def test_progress_updates_without_a_newline_do_not_pile_up(self):
         out = io.BytesIO()
@@ -233,6 +250,39 @@ class CaptureTests(unittest.TestCase):
                 self.assertLessEqual(cap.tail_bytes, tail)
                 self.assertEqual(cap.omitted + cap.written + cap.tail_bytes,
                                  sum(len(line) for line in lines))
+
+    def test_a_secret_running_through_the_cut_is_redacted_whole(self):
+        line = "DB_PASSWORD=" + "A" * 5000 + "SECRET_SUFFIX\n"
+        out = io.BytesIO()
+        cap = ac.Capture(out, False, 100000, 100000, line_chars=1000)
+        cap.feed(line.encode())
+        cap.finish()
+        text = out.getvalue().decode()
+        self.assertEqual(text, "DB_PASSWORD=<REDACTED>\n")
+
+    def test_a_secret_whose_name_was_cut_does_not_show_its_last_part(self):
+        line = ("w " * 1500 + "PASSWORD=" + "Z" * 400 + " " + "t " * 425
+                + "\n")
+        out = io.BytesIO()
+        cap = ac.Capture(out, False, 100000, 100000, line_chars=1000)
+        cap.feed(line.encode())
+        text = out.getvalue().decode()
+        self.assertIn("characters omitted", text)
+        self.assertNotIn("ZZZZZ", text)
+        self.assertTrue(text.endswith("t t t \n"))
+
+    def test_a_long_line_of_plain_text_keeps_both_ends_when_not_scrubbed(self):
+        line = "a" * 3000 + "b" * 3000 + "\n"
+        out = io.BytesIO()
+        cap = ac.Capture(out, True, 100000, 100000, line_chars=1000)
+        cap.feed(line.encode())
+        text = out.getvalue().decode()
+        self.assertTrue(text.startswith("a" * 1000 + " ... 4000 characters"))
+        self.assertTrue(text.endswith("b" * 1000 + "\n"))
+
+    def test_the_cut_mark_cannot_be_forged_by_the_output(self):
+        text, _ = self.capture(["a\ue000999\ue000b\n".encode()])
+        self.assertEqual(text, "a999b\n")
 
     def test_scrubbing_can_be_turned_off(self):
         text, _ = self.capture([b"password=hunter22\n"], raw=True)
@@ -380,9 +430,19 @@ class RunTests(ScriptTestCase):
         self.assertNotIn("hunter22", self.latest())
         self.assertIn("\npassword=<REDACTED>\n", self.latest())
         self.assertEqual(fields(self.latest())["command"],
-                         "echo password=<REDACTED>")
+                         "echo 'password=<REDACTED>'")
         self.run_script("--raw", "--", "echo", "password=hunter22")
         self.assertIn("\npassword=hunter22\n", self.latest())
+
+    def test_a_secret_with_spaces_in_an_argument_is_redacted_whole(self):
+        self.run_script("--", "env", "DB_PASSWORD=alpha omega", "true")
+        shown = fields(self.latest())["command"]
+        self.assertNotIn("alpha", shown)
+        self.assertNotIn("omega", shown)
+        self.assertEqual(shown, "env 'DB_PASSWORD=<REDACTED>' true")
+        self.run_script("--raw", "--", "env", "DB_PASSWORD=alpha omega",
+                        "true")
+        self.assertIn("alpha omega", fields(self.latest())["command"])
 
     def test_long_output_is_cut_in_the_middle_and_still_finishes(self):
         self.run_script(
@@ -662,6 +722,63 @@ class PruneTests(ScriptTestCase):
         self.assertIn("20200101-000000-old.log", self.files())
 
 
+class InterruptTests(ScriptTestCase):
+    def test_ctrl_c_goes_to_the_command_and_its_cleanup_is_captured(self):
+        script = ('trap "echo cleaning up; exit 130" INT; echo ready; '
+                  'while :; do sleep 0.05; done')
+        path = os.path.join(self.work, "int.log")
+        proc = subprocess.Popen(
+            [SCRIPT, "--no-copy", "-q", "int.log", "--", "sh", "-c", script],
+            cwd=self.work, env=self.env(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            deadline = time.time() + 10
+            seen = ""
+            while time.time() < deadline and "ready" not in seen:
+                time.sleep(0.05)
+                if os.path.exists(path):
+                    with open(path) as fh:
+                        seen = fh.read()
+            self.assertIn("\nready\n", seen)
+            os.killpg(proc.pid, signal.SIGINT)  # what Ctrl-C does
+            proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+        self.assertEqual(proc.returncode, 130)
+        with open(path) as fh:
+            text = fh.read()
+        self.assertIn("\ncleaning up\n", text)
+        self.assertEqual(fields(text)["exit"], "130")
+        self.assertIn(FINISHED, text)
+
+    def test_a_command_that_prints_a_lot_after_the_interrupt_does_not_block(
+            self):
+        script = ('trap "seq 1 200000; exit 7" INT; echo ready; '
+                  'while :; do sleep 0.05; done')
+        path = os.path.join(self.work, "flood.log")
+        proc = subprocess.Popen(
+            [SCRIPT, "--no-copy", "-q", "flood.log", "--", "sh", "-c",
+             script], cwd=self.work, env=self.env(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            deadline = time.time() + 10
+            seen = ""
+            while time.time() < deadline and "ready" not in seen:
+                time.sleep(0.05)
+                if os.path.exists(path):
+                    with open(path) as fh:
+                        seen = fh.read()
+            os.killpg(proc.pid, signal.SIGINT)
+            proc.communicate(timeout=60)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+        self.assertEqual(proc.returncode, 7)
+        with open(path) as fh:
+            self.assertIn("\n200000\n", fh.read())
+
+
 class FollowTests(ScriptTestCase):
     def test_the_file_grows_while_the_command_runs(self):
         path = os.path.join(self.work, "live.log")
@@ -694,15 +811,20 @@ class FollowTests(ScriptTestCase):
 # A terminal
 #------------------------------------------------------------------------------
 class PtyTests(ScriptTestCase):
-    def run_in_pty(self, *args, typed=None, stdin_tty=False, **extra):
+    def run_in_pty(self, *args, typed=None, stdin_tty=False,
+                   stdin_data=None, **extra):
         """Run with stdout (and maybe stdin) on a pseudo-terminal.  Returns
         (status, what the terminal showed)."""
         master, slave = pty.openpty()
         proc = subprocess.Popen(
             [SCRIPT, "--no-copy"] + list(args), cwd=self.work,
             env=self.env(**extra), stdout=slave, stderr=slave,
-            stdin=slave if stdin_tty else subprocess.DEVNULL)
+            stdin=(subprocess.PIPE if stdin_data is not None else
+                   slave if stdin_tty else subprocess.DEVNULL))
         os.close(slave)
+        if stdin_data is not None:
+            proc.stdin.write(stdin_data)
+            proc.stdin.close()
         shown = b""
         deadline = time.time() + 20
         sent = typed is None
@@ -725,6 +847,9 @@ class PtyTests(ScriptTestCase):
                     break
             status = proc.wait(timeout=10)
         finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
             os.close(master)
         return status, shown.decode(errors="replace")
 
@@ -770,6 +895,17 @@ class PtyTests(ScriptTestCase):
         last = shown.strip().splitlines()[-1].strip()
         self.assertTrue(last.startswith(self.cap), last)
         self.assertTrue(last.endswith("-echo.log"), last)
+
+    def test_piped_input_reaches_the_command_under_a_terminal(self):
+        status, _ = self.run_in_pty("--", "cat", stdin_data=b"hello\n")
+        self.assertEqual(status, 0)
+        self.assertIn("\nhello\n", self.latest())
+
+    def test_input_from_dev_null_gives_the_command_an_end_of_file(self):
+        status, _ = self.run_in_pty(
+            "--", "sh", "-c", "read x || echo no-input")
+        self.assertEqual(status, 0)
+        self.assertIn("\nno-input\n", self.latest())
 
     def test_keystrokes_reach_the_command(self):
         status, _ = self.run_in_pty(
