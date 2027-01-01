@@ -16,6 +16,7 @@ import importlib.util
 import io
 import os
 import pty
+import re
 import select
 import shutil
 import stat
@@ -28,7 +29,18 @@ import unittest
 SCRIPT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "..", "..", "home", ".local", "bin", "agent-capture")
+START = "# ---- agent-capture: start ----"
 FINISHED = "# ---- agent-capture: finished ----"
+
+
+def fields(text):
+    """The `# key:   value` lines of a capture, as a dict."""
+    found = {}
+    for line in text.splitlines():
+        match = re.match(r"^# (\w+): +(.*)$", line)
+        if match:
+            found[match.group(1)] = match.group(2)
+    return found
 
 
 def load_script():
@@ -220,14 +232,23 @@ class RunTests(ScriptTestCase):
         text = self.latest()
         lines = text.splitlines()
         self.assertEqual(lines[0], "# agent-capture")
-        self.assertIn("# command: sh -c 'echo out; exit 3'", lines)
-        self.assertIn("# cwd: " + os.path.realpath(self.work), lines)
-        self.assertTrue(any(line.startswith("# host: ") for line in lines))
+        found = fields(text)
+        self.assertEqual(found["command"], "sh -c 'echo out; exit 3'")
+        self.assertEqual(found["cwd"], os.path.realpath(self.work))
+        self.assertTrue(found["host"])
+        self.assertLess(lines.index(START), lines.index("out"))
         self.assertLess(lines.index("out"), lines.index(FINISHED))
-        self.assertIn("# exit: 3", lines)
-        for label in ("# started: ", "# ended: ", "# duration: ", "# cpu: "):
-            self.assertTrue(any(line.startswith(label) for line in lines),
-                            label)
+        self.assertTrue(lines[lines.index(START) - 1].startswith("# host:"))
+        self.assertEqual(found["exit"], "3")
+        for key in ("started", "ended", "duration", "cpu"):
+            self.assertIn(key, found)
+
+    def test_the_values_line_up_in_one_column(self):
+        self.run_script("--", "true")
+        columns = {re.match(r"^# \w+: +", line).end()
+                   for line in self.latest().splitlines()
+                   if re.match(r"^# \w+: +", line)}
+        self.assertEqual(len(columns), 1, columns)
 
     def test_the_screen_gets_the_same_lines_and_stderr_gets_the_path(self):
         done = self.run_script("--", "echo", "hello")
@@ -289,19 +310,20 @@ class RunTests(ScriptTestCase):
         done = self.run_script("--", "no-such-command-here")
         self.assertEqual(done.returncode, 127)
         self.assertIn("no-such-command-here", self.latest())
-        self.assertIn("# exit: 127", self.latest())
+        self.assertEqual(fields(self.latest())["exit"], "127")
 
     def test_a_command_killed_by_a_signal_reports_it(self):
         done = self.run_script("--", "sh", "-c", "kill -TERM $$")
         self.assertEqual(done.returncode, 143)
-        self.assertIn("# exit: 143 (killed by signal 15, SIGTERM)",
-                      self.latest())
+        self.assertEqual(fields(self.latest())["exit"],
+                         "143 (killed by signal 15, SIGTERM)")
 
     def test_secrets_are_scrubbed_unless_raw(self):
         self.run_script("--", "echo", "password=hunter22")
         self.assertNotIn("hunter22", self.latest())
         self.assertIn("\npassword=<REDACTED>\n", self.latest())
-        self.assertIn("# command: echo password=<REDACTED>", self.latest())
+        self.assertEqual(fields(self.latest())["command"],
+                         "echo password=<REDACTED>")
         self.run_script("--raw", "--", "echo", "password=hunter22")
         self.assertIn("\npassword=hunter22\n", self.latest())
 
@@ -326,14 +348,15 @@ class RunTests(ScriptTestCase):
         subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"],
                        cwd=repo, check=True, env=self.env())
         self.run_script("--", "true", cwd=repo)
-        self.assertRegex(self.latest(), r"# git: trunk @ [0-9a-f]+\n")
+        self.assertRegex(fields(self.latest())["git"], r"^trunk @ [0-9a-f]+$")
         open(os.path.join(repo, "new"), "w").close()
         self.run_script("--", "true", cwd=repo)
-        self.assertRegex(self.latest(), r"# git: trunk @ [0-9a-f]+ \(dirty\)")
+        self.assertRegex(fields(self.latest())["git"],
+                         r"^trunk @ [0-9a-f]+ \(dirty\)$")
 
     def test_no_git_line_outside_a_repository(self):
         self.run_script("--", "true", cwd=self.tmp)
-        self.assertNotIn("# git:", self.latest())
+        self.assertNotIn("git", fields(self.latest()))
 
 
 class StdinTests(ScriptTestCase):
@@ -341,9 +364,9 @@ class StdinTests(ScriptTestCase):
         done = self.run_script(stdin=b"from a pipe\n")
         self.assertEqual(done.returncode, 0)
         text = self.latest()
-        self.assertIn("# command: (stdin)", text)
+        self.assertEqual(fields(text)["command"], "(stdin)")
         self.assertIn("\nfrom a pipe\n", text)
-        self.assertIn("# exit: n/a (read from stdin)", text)
+        self.assertEqual(fields(text)["exit"], "n/a (read from stdin)")
         self.assertIn("from a pipe", done.stdout.decode())
         names = [name for name in self.files() if name != "latest"]
         self.assertRegex(names[0], r"-stdin\.log$")
@@ -421,7 +444,7 @@ class FileArgumentTests(ScriptTestCase):
         with open(path) as fh:
             text = fh.read()
         self.assertIn("\nsecond\n", text)
-        self.assertNotIn("first\n", text.replace("# command: echo first", ""))
+        self.assertNotIn("first\n", text.replace("echo first", ""))
 
     def test_a_file_that_is_not_a_capture_is_refused(self):
         path = os.path.join(self.work, "main.py")
@@ -577,13 +600,25 @@ class PtyTests(ScriptTestCase):
     def test_the_header_and_footer_are_coloured_on_screen_only(self):
         _, shown = self.run_in_pty("--", "true")
         self.assertIn("\x1b[36m# agent-capture", shown)
-        self.assertIn("\x1b[32m" + FINISHED, shown)
+        self.assertIn("\x1b[36m" + START, shown)
+        self.assertIn("\x1b[36m" + FINISHED, shown)
         self.assertNotIn("\x1b", self.latest())
 
-    def test_a_failing_command_gets_a_red_footer(self):
+    def test_the_footer_is_cyan_whatever_the_exit_status(self):
         status, shown = self.run_in_pty("--", "sh", "-c", "exit 4")
         self.assertEqual(status, 4)
-        self.assertIn("\x1b[31m" + FINISHED, shown)
+        self.assertIn("\x1b[36m" + FINISHED, shown)
+
+    def test_keys_are_cyan_and_values_green_and_they_line_up(self):
+        _, shown = self.run_in_pty("--", "true")
+        self.assertRegex(
+            shown, "\x1b\\[36m# command: +\x1b\\[0m\x1b\\[32mtrue\x1b\\[0m")
+        self.assertRegex(
+            shown, "\x1b\\[36m# exit: +\x1b\\[0m\x1b\\[32m0\x1b\\[0m")
+        columns = {len(re.sub(r"\x1b\[[0-9;]*m", "", m.group(0)))
+                   for m in re.finditer(
+                       r"\x1b\[36m# \w+: +\x1b\[0m", shown)}
+        self.assertEqual(len(columns), 1, columns)
 
     def test_no_colour_when_no_color_is_set(self):
         _, shown = self.run_in_pty("--", "true", NO_COLOR="1")
@@ -612,7 +647,7 @@ class PtyTests(ScriptTestCase):
     def test_a_missing_command_is_127_under_a_terminal_too(self):
         status, _ = self.run_in_pty("--", "no-such-command-here")
         self.assertEqual(status, 127)
-        self.assertIn("# exit: 127", self.latest())
+        self.assertEqual(fields(self.latest())["exit"], "127")
 
 
 if __name__ == "__main__":
