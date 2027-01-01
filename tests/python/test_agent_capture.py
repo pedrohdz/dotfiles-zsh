@@ -13,6 +13,7 @@ does not flag this file.
 
 import importlib.machinery
 import importlib.util
+import contextlib
 import io
 import os
 import pty
@@ -26,6 +27,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SCRIPT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -159,10 +161,34 @@ class ScrubArgTests(unittest.TestCase):
         self.assertEqual(ac.scrub_arg("author=Pedro H"), "author=Pedro H")
 
 
+class EscalationTests(unittest.TestCase):
+    def test_interrupts_are_counted_within_the_window(self):
+        escalation = ac.Escalation(window=3)
+        self.assertEqual([escalation.hit(0), escalation.hit(1),
+                          escalation.hit(2.5)], [1, 2, 3])
+
+    def test_old_interrupts_are_forgotten(self):
+        escalation = ac.Escalation(window=3)
+        escalation.hit(0)
+        escalation.hit(1)
+        self.assertEqual(escalation.hit(10), 1)
+
+
+class DescribeExitTests(unittest.TestCase):
+    def test_the_exit_line(self):
+        self.assertEqual(ac.describe_exit(3, 0, True, None), "3")
+        self.assertEqual(ac.describe_exit(143, 15, True, None),
+                         "143 (killed by signal 15, SIGTERM)")
+        self.assertEqual(ac.describe_exit(0, 0, False, None),
+                         "n/a (read from stdin)")
+        self.assertEqual(ac.describe_exit(1, 0, True, "n/a (why)"),
+                         "n/a (why)")
+
+
 class CaptureTests(unittest.TestCase):
-    def capture(self, chunks, head=1000, tail=1000, raw=False):
+    def capture(self, chunks, head=1000, tail=1000, **options):
         out = io.BytesIO()
-        cap = ac.Capture(out, raw, head, tail)
+        cap = ac.Capture(out, head, tail, **options)
         for chunk in chunks:
             cap.feed(chunk)
         cap.finish()
@@ -204,7 +230,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_an_endless_line_keeps_only_its_start_and_its_end(self):
         out = io.BytesIO()
-        cap = ac.Capture(out, False, 100000, 100000, line_chars=2000)
+        cap = ac.Capture(out, 100000, 100000, line_chars=2000)
         for number in range(2000):
             cap.feed(b"x" * 1000)
             self.assertLessEqual(len(cap.pending), 2 * 2000 + 1000)
@@ -218,7 +244,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_progress_updates_without_a_newline_do_not_pile_up(self):
         out = io.BytesIO()
-        cap = ac.Capture(out, False, 100000, 100000)
+        cap = ac.Capture(out, 100000, 100000)
         for percent in range(50000):
             cap.feed(("%d%%\r" % percent).encode())
             self.assertLess(len(cap.pending), 40)
@@ -227,7 +253,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_a_progress_line_after_a_cut_starts_over(self):
         out = io.BytesIO()
-        cap = ac.Capture(out, False, 100000, 100000, line_chars=10)
+        cap = ac.Capture(out, 100000, 100000, line_chars=10)
         cap.feed(b"a" * 100 + b"\rdone\n")
         self.assertEqual(out.getvalue().decode(), "done\n")
 
@@ -254,7 +280,7 @@ class CaptureTests(unittest.TestCase):
     def test_a_secret_running_through_the_cut_is_redacted_whole(self):
         line = "DB_PASSWORD=" + "A" * 5000 + "SECRET_SUFFIX\n"
         out = io.BytesIO()
-        cap = ac.Capture(out, False, 100000, 100000, line_chars=1000)
+        cap = ac.Capture(out, 100000, 100000, line_chars=1000)
         cap.feed(line.encode())
         cap.finish()
         text = out.getvalue().decode()
@@ -264,7 +290,7 @@ class CaptureTests(unittest.TestCase):
         line = ("w " * 1500 + "PASSWORD=" + "Z" * 400 + " " + "t " * 425
                 + "\n")
         out = io.BytesIO()
-        cap = ac.Capture(out, False, 100000, 100000, line_chars=1000)
+        cap = ac.Capture(out, 100000, 100000, line_chars=1000)
         cap.feed(line.encode())
         text = out.getvalue().decode()
         self.assertIn("characters omitted", text)
@@ -274,7 +300,8 @@ class CaptureTests(unittest.TestCase):
     def test_a_long_line_of_plain_text_keeps_both_ends_when_not_scrubbed(self):
         line = "a" * 3000 + "b" * 3000 + "\n"
         out = io.BytesIO()
-        cap = ac.Capture(out, True, 100000, 100000, line_chars=1000)
+        cap = ac.Capture(out, 100000, 100000, line_chars=1000,
+                         scrub=False)
         cap.feed(line.encode())
         text = out.getvalue().decode()
         self.assertTrue(text.startswith("a" * 1000 + " ... 4000 characters"))
@@ -284,8 +311,44 @@ class CaptureTests(unittest.TestCase):
         text, _ = self.capture(["a\ue000999\ue000b\n".encode()])
         self.assertEqual(text, "a999b\n")
 
+    def test_raw_keeps_escape_codes_and_carriage_returns(self):
+        data = b"\x1b[31mred\x1b[0m\r\n10%\r50%\r100%\n"
+        text, _ = self.capture([data], scrub=False, clean=False)
+        self.assertEqual(text, data.decode())
+
+    def test_unredacted_still_cleans_the_output(self):
+        text, _ = self.capture(
+            [b"\x1b[31mpassword=hunter22\x1b[0m\n10%\r50%\n"], scrub=False)
+        self.assertEqual(text, "password=hunter22\n50%\n")
+
+    def test_raw_still_scrubs_and_a_found_secret_loses_its_colour(self):
+        data = (b"\x1b[32mall good\x1b[0m\n"
+                b"\x1b[1mpassword\x1b[0m= hunter22\n")
+        text, _ = self.capture([data], clean=False)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "\x1b[32mall good\x1b[0m")
+        self.assertNotIn("hunter22", text)
+        self.assertEqual(lines[1], "password= <REDACTED>")
+
+    def test_raw_still_drops_private_key_blocks(self):
+        begin = "-----BEGIN " + "PRIVATE KEY-----"
+        end = "-----END " + "PRIVATE KEY-----"
+        text, _ = self.capture(
+            [("\x1b[31m%s\nMIIE\n%s\x1b[0m\n" % (begin, end)).encode()],
+            clean=False)
+        self.assertEqual(text, "<PRIVATE KEY REDACTED>\n")
+
+    def test_raw_keeps_an_endless_progress_line_but_bounds_it(self):
+        out = io.BytesIO()
+        cap = ac.Capture(out, 100000, 100000, line_chars=500, clean=False)
+        for percent in range(20000):
+            cap.feed(("%d%%\r" % percent).encode())
+            self.assertLessEqual(len(cap.pending), 1100)
+        cap.finish()
+        self.assertIn("characters omitted", out.getvalue().decode())
+
     def test_scrubbing_can_be_turned_off(self):
-        text, _ = self.capture([b"password=hunter22\n"], raw=True)
+        text, _ = self.capture([b"password=hunter22\n"], scrub=False)
         self.assertEqual(text, "password=hunter22\n")
         text, _ = self.capture([b"password=hunter22\n"])
         self.assertEqual(text, "password=<REDACTED>\n")
@@ -425,14 +488,50 @@ class RunTests(ScriptTestCase):
         self.assertEqual(fields(self.latest())["exit"],
                          "143 (killed by signal 15, SIGTERM)")
 
-    def test_secrets_are_scrubbed_unless_raw(self):
+    def test_secrets_are_scrubbed_unless_unredacted(self):
         self.run_script("--", "echo", "password=hunter22")
         self.assertNotIn("hunter22", self.latest())
         self.assertIn("\npassword=<REDACTED>\n", self.latest())
         self.assertEqual(fields(self.latest())["command"],
                          "echo 'password=<REDACTED>'")
-        self.run_script("--raw", "--", "echo", "password=hunter22")
+        self.run_script("--unredacted", "--", "echo", "password=hunter22")
         self.assertIn("\npassword=hunter22\n", self.latest())
+        self.assertEqual(fields(self.latest())["command"],
+                         "echo password=hunter22")
+
+    def test_raw_keeps_colour_codes_in_the_file(self):
+        self.run_script("--raw", "--", "printf", r"\033[31mred\033[0m\n")
+        self.assertIn("\n\x1b[31mred\x1b[0m\n", self.latest())
+        self.run_script("--", "printf", r"\033[31mred\033[0m\n")
+        self.assertNotIn("\x1b", self.latest())
+
+    def test_raw_still_scrubs_a_secret_that_colour_codes_split(self):
+        # The secret comes from the environment, so it is not in the header.
+        self.run_script(
+            "--raw", "--", "sh", "-c",
+            r'printf "\033[1mpassword\033[0m=%s\n" "$SECRET_VALUE"',
+            SECRET_VALUE="hunter22")
+        self.assertNotIn("hunter22", self.latest())
+        self.assertIn("\npassword=<REDACTED>\n", self.latest())
+
+    def test_unredacted_still_removes_colour_codes(self):
+        self.run_script("--unredacted", "--", "printf",
+                        r"\033[31mpassword=hunter22\033[0m\n")
+        self.assertIn("\npassword=hunter22\n", self.latest())
+        self.assertNotIn("\x1b", self.latest())
+
+    def test_the_header_says_which_switches_were_used(self):
+        self.run_script("--", "true")
+        self.assertNotIn("mode", fields(self.latest()))
+        for flags, mode in ((["--unredacted"], "unredacted"),
+                            (["--raw"], "raw"),
+                            (["--raw", "--unredacted"], "unredacted, raw")):
+            with self.subTest(flags=flags):
+                self.run_script(*flags, "--", "true")
+                self.assertEqual(fields(self.latest())["mode"], mode)
+                lines = self.latest().splitlines()
+                self.assertTrue(lines[lines.index(START) - 1]
+                                .startswith("# mode:"))
 
     def test_a_secret_with_spaces_in_an_argument_is_redacted_whole(self):
         self.run_script("--", "env", "DB_PASSWORD=alpha omega", "true")
@@ -440,8 +539,8 @@ class RunTests(ScriptTestCase):
         self.assertNotIn("alpha", shown)
         self.assertNotIn("omega", shown)
         self.assertEqual(shown, "env 'DB_PASSWORD=<REDACTED>' true")
-        self.run_script("--raw", "--", "env", "DB_PASSWORD=alpha omega",
-                        "true")
+        self.run_script("--unredacted", "--", "env",
+                        "DB_PASSWORD=alpha omega", "true")
         self.assertIn("alpha omega", fields(self.latest())["command"])
 
     def test_long_output_is_cut_in_the_middle_and_still_finishes(self):
@@ -722,6 +821,138 @@ class PruneTests(ScriptTestCase):
         self.assertIn("20200101-000000-old.log", self.files())
 
 
+class FooterAlwaysTests(ScriptTestCase):
+    def call_main(self, path, failure):
+        err = io.StringIO()
+        with mock.patch.object(ac, "run_pipe", side_effect=failure), \
+                mock.patch.object(ac, "run_pty", side_effect=failure), \
+                contextlib.redirect_stderr(err):
+            code = ac.main(["--no-copy", "-q", path, "--", "true"])
+        with open(path) as fh:
+            return code, fh.read(), err.getvalue()
+
+    def test_an_error_of_ours_still_closes_the_file(self):
+        path = os.path.join(self.work, "boom.log")
+        code, text, err = self.call_main(path, RuntimeError("boom"))
+        self.assertEqual(code, 1)
+        self.assertIn(FINISHED, text)
+        self.assertEqual(fields(text)["exit"],
+                         "n/a (agent-capture failed: boom)")
+        self.assertIn("error: boom", err)
+
+    def test_an_interrupt_outside_a_run_still_closes_the_file(self):
+        path = os.path.join(self.work, "int.log")
+        code, text, _ = self.call_main(path, KeyboardInterrupt())
+        self.assertEqual(code, 130)
+        self.assertIn(FINISHED, text)
+        self.assertEqual(fields(text)["exit"],
+                         "130 (interrupted by signal 2, SIGINT)")
+
+
+class SignalTests(ScriptTestCase):
+    """Signals sent to agent-capture while it runs a command on a pipe."""
+
+    def start(self, name, script, stdin=None):
+        path = os.path.join(self.work, name)
+        proc = subprocess.Popen(
+            [SCRIPT, "--no-copy", "-q", name] +
+            (["--", "sh", "-c", script] if script else []),
+            cwd=self.work, env=self.env(), stdin=stdin,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+        self.addCleanup(self.reap, proc)
+        return proc, path
+
+    def reap(self, proc):
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+
+    def wait_for(self, path, text, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if os.path.exists(path):
+                with open(path) as fh:
+                    if text in fh.read():
+                        return
+            time.sleep(0.05)
+        self.fail("%r never appeared in %s" % (text, path))
+
+    def read(self, path):
+        with open(path) as fh:
+            return fh.read()
+
+    def test_term_hup_and_quit_are_passed_on_and_the_run_is_recorded(self):
+        script = ('trap "echo got-signal; exit 3" TERM HUP QUIT; echo ready; '
+                  'while :; do sleep 0.05; done')
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            with self.subTest(signal=number.name):
+                proc, path = self.start("s-%d.log" % number, script)
+                self.wait_for(path, "\nready\n")
+                os.kill(proc.pid, number)  # to agent-capture alone
+                proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, 3)
+                text = self.read(path)
+                self.assertIn("\ngot-signal\n", text)
+                self.assertEqual(fields(text)["exit"], "3")
+
+    def test_a_second_ctrl_c_asks_a_command_that_ignores_it_to_stop(self):
+        proc, path = self.start(
+            "two.log", 'trap "" INT; echo ready; while :; do sleep 0.05; done')
+        self.wait_for(path, "\nready\n")
+        os.killpg(proc.pid, signal.SIGINT)
+        time.sleep(0.3)
+        self.assertIsNone(proc.poll())  # one Ctrl-C is the command's to take
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 143)
+        self.assertEqual(fields(self.read(path))["exit"],
+                         "143 (killed by signal 15, SIGTERM)")
+
+    def test_a_third_ctrl_c_kills_a_command_that_ignores_term_too(self):
+        proc, path = self.start(
+            "three.log",
+            'trap "" INT TERM; echo ready; while :; do sleep 0.05; done')
+        self.wait_for(path, "\nready\n")
+        for _ in range(3):
+            os.killpg(proc.pid, signal.SIGINT)
+            time.sleep(0.2)
+        proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 137)
+        self.assertEqual(fields(self.read(path))["exit"],
+                         "137 (killed by signal 9, SIGKILL)")
+
+    def test_a_repeated_term_kills_a_command_that_ignores_it(self):
+        proc, path = self.start(
+            "term2.log",
+            'trap "" TERM; echo ready; while :; do sleep 0.05; done')
+        self.wait_for(path, "\nready\n")
+        os.kill(proc.pid, signal.SIGTERM)
+        time.sleep(0.3)
+        self.assertIsNone(proc.poll())
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 137)
+
+    def test_reading_stdin_an_interrupt_ends_the_read_and_is_recorded(self):
+        for number, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=number.name):
+                proc, path = self.start("in-%d.log" % number, None,
+                                        stdin=subprocess.PIPE)
+                proc.stdin.write(b"some input\n")
+                proc.stdin.flush()
+                self.wait_for(path, "\nsome input\n")
+                os.kill(proc.pid, number)
+                proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, code)
+                text = self.read(path)
+                self.assertIn(FINISHED, text)
+                self.assertEqual(
+                    fields(text)["exit"],
+                    "%d (interrupted by signal %d, %s)" % (
+                        code, number, number.name))
+
+
 class InterruptTests(ScriptTestCase):
     def test_ctrl_c_goes_to_the_command_and_its_cleanup_is_captured(self):
         script = ('trap "echo cleaning up; exit 130" INT; echo ready; '
@@ -734,7 +965,7 @@ class InterruptTests(ScriptTestCase):
         try:
             deadline = time.time() + 10
             seen = ""
-            while time.time() < deadline and "ready" not in seen:
+            while time.time() < deadline and "\nready\n" not in seen:
                 time.sleep(0.05)
                 if os.path.exists(path):
                     with open(path) as fh:
@@ -764,7 +995,7 @@ class InterruptTests(ScriptTestCase):
         try:
             deadline = time.time() + 10
             seen = ""
-            while time.time() < deadline and "ready" not in seen:
+            while time.time() < deadline and "\nready\n" not in seen:
                 time.sleep(0.05)
                 if os.path.exists(path):
                     with open(path) as fh:
@@ -790,7 +1021,7 @@ class FollowTests(ScriptTestCase):
         try:
             deadline = time.time() + 2.5
             seen = ""
-            while time.time() < deadline and "first" not in seen:
+            while time.time() < deadline and "\nfirst\n" not in seen:
                 time.sleep(0.05)
                 if os.path.exists(path):
                     with open(path) as fh:
@@ -812,9 +1043,13 @@ class FollowTests(ScriptTestCase):
 #------------------------------------------------------------------------------
 class PtyTests(ScriptTestCase):
     def run_in_pty(self, *args, typed=None, stdin_tty=False,
-                   stdin_data=None, **extra):
+                   stdin_data=None, wait_for=None, send=None, **extra):
         """Run with stdout (and maybe stdin) on a pseudo-terminal.  Returns
-        (status, what the terminal showed)."""
+        (status, what the terminal showed).  `typed` (bytes to the terminal)
+        and `send` (a signal number, sent to agent-capture alone) happen once
+        `wait_for` has been shown (carriage returns ignored), or at once
+        without it.  Match a whole output line: the header shown first holds
+        the command line, and so the words in it."""
         master, slave = pty.openpty()
         proc = subprocess.Popen(
             [SCRIPT, "--no-copy"] + list(args), cwd=self.work,
@@ -826,15 +1061,11 @@ class PtyTests(ScriptTestCase):
             proc.stdin.write(stdin_data)
             proc.stdin.close()
         shown = b""
-        deadline = time.time() + 20
-        sent = typed is None
+        deadline = time.time() + 30
+        acted = typed is None and send is None
         try:
             while time.time() < deadline:
                 ready, _, _ = select.select([master], [], [], 0.2)
-                if not sent:
-                    time.sleep(0.5)
-                    os.write(master, typed)
-                    sent = True
                 if master in ready:
                     try:
                         data = os.read(master, 65536)
@@ -845,7 +1076,17 @@ class PtyTests(ScriptTestCase):
                     shown += data
                 elif proc.poll() is not None:
                     break
-            status = proc.wait(timeout=10)
+                if not acted and (
+                        wait_for is None
+                        or wait_for in shown.decode(
+                            errors="replace").replace("\r", "")):
+                    time.sleep(0.3)  # let the command settle in
+                    if typed is not None:
+                        os.write(master, typed)
+                    if send is not None:
+                        os.kill(proc.pid, send)
+                    acted = True
+            status = proc.wait(timeout=20)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -906,6 +1147,69 @@ class PtyTests(ScriptTestCase):
             "--", "sh", "-c", "read x || echo no-input")
         self.assertEqual(status, 0)
         self.assertIn("\nno-input\n", self.latest())
+
+    def test_ctrl_c_typed_at_the_terminal_reaches_the_command(self):
+        status, _ = self.run_in_pty(
+            "--", "sh", "-c",
+            'trap "echo cleaned; exit 130" INT; echo ready; '
+            'while :; do sleep 0.05; done',
+            typed=b"\x03", stdin_tty=True, wait_for="\nready\n")
+        self.assertEqual(status, 130)
+        # The terminal echoes the typed Ctrl-C as ^C.
+        self.assertRegex(self.latest(), r"\n(\^C)?cleaned\n")
+
+    def test_two_ctrl_c_in_a_row_stop_a_command_that_ignores_them(self):
+        status, _ = self.run_in_pty(
+            "--", "sh", "-c",
+            'trap "" INT; echo ready; while :; do sleep 0.05; done',
+            typed=b"\x03\x03", stdin_tty=True, wait_for="\nready\n")
+        self.assertEqual(status, 143)
+        self.assertIn("killed by signal 15", self.latest())
+
+    def test_an_interrupt_from_outside_goes_to_the_command(self):
+        status, _ = self.run_in_pty(
+            "--", "sh", "-c",
+            'trap "echo cleaned; exit 130" INT; echo ready; '
+            'while :; do sleep 0.05; done',
+            send=signal.SIGINT, wait_for="\nready\n")
+        self.assertEqual(status, 130)
+        self.assertIn("\ncleaned\n", self.latest())
+
+    def test_term_and_quit_are_passed_on_under_a_terminal_too(self):
+        for number in (signal.SIGTERM, signal.SIGQUIT):
+            with self.subTest(signal=number.name):
+                status, _ = self.run_in_pty(
+                    "--", "sh", "-c",
+                    'trap "echo got; exit 4" TERM QUIT; echo ready; '
+                    'while :; do sleep 0.05; done',
+                    send=number, wait_for="\nready\n")
+                self.assertEqual(status, 4)
+                self.assertIn("\ngot\n", self.latest())
+
+    def test_a_signal_reaches_the_whole_process_group_of_the_command(self):
+        # HUP is ignored (and so inherited by the sleeper), because the
+        # terminal's hang-up would otherwise kill it when the shell dies.
+        pidfile = os.path.join(self.tmp, "sleeper.pid")
+        began = time.time()
+        status, _ = self.run_in_pty(
+            "--", "sh", "-c",
+            'trap "" HUP; sleep 40 & echo $! > %s; echo ready; wait' % pidfile,
+            send=signal.SIGTERM, wait_for="\nready\n")
+        # Without the group signal the sleeper would keep the terminal open
+        # and agent-capture would wait for it.
+        self.assertLess(time.time() - began, 15)
+        self.assertEqual(status, 143)
+        with open(pidfile) as fh:
+            sleeper = int(fh.read())
+        for _ in range(50):
+            try:
+                os.kill(sleeper, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(sleeper, signal.SIGKILL)
+            self.fail("the sleeper outlived agent-capture")
 
     def test_keystrokes_reach_the_command(self):
         status, _ = self.run_in_pty(
