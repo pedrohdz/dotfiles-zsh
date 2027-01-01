@@ -37,11 +37,18 @@ written.  A second Ctrl-C within 3 seconds asks the command to stop
 (SIGTERM) and a third kills it (SIGKILL), so a command that ignores Ctrl-C
 cannot trap you; the same goes for a repeated SIGTERM, SIGHUP or SIGQUIT.  In
 the terminal mode the signals go to the command's whole process group.
-Reading from stdin, an interrupt ends the read and is recorded.
+Reading from stdin, an interrupt ends the read and is recorded.  A signal at
+any other time (while the header is made, or the footer written) is recorded
+too, and the footer is always written.
+
+A command that leaves a background process holding its output open (a
+daemon, `sleep 60 &`) does not hold agent-capture: a moment after the command
+itself has ended it stops reading, and the footer has a `note` line.
 
 Environment: AGENT_CAPTURE_DIR, AGENT_CAPTURE_HEAD_BYTES (default 150000),
 AGENT_CAPTURE_TAIL_BYTES (50000), AGENT_CAPTURE_LINE_CHARS (20000),
-AGENT_CAPTURE_KEEP_DAYS (7), AGENT_CAPTURE_BELL_SECS (5), NO_COLOR.
+AGENT_CAPTURE_KEEP_DAYS (7), AGENT_CAPTURE_BELL_SECS (5),
+AGENT_CAPTURE_LINGER_SECS (1), NO_COLOR.
 """
 
 import argparse
@@ -76,6 +83,13 @@ NAME_RE = re.compile(r"^\d{8}-\d{6}-.*\.log$")
 def env_int(name, default):
     try:
         return int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+
+
+def env_float(name, default):
+    try:
+        return float(os.environ.get(name, ""))
     except ValueError:
         return default
 
@@ -136,10 +150,33 @@ def scrub_arg(arg):
     in a `KEY=value` argument the whole value goes, spaces and all.  The
     shell quoting that joins the arguments would otherwise hide where a
     value ends."""
+    arg = clean_line(arg)  # an escape code between name and = hides it
     match = KEY_ASSIGN_RE.match(arg)
     if match:
         return match.group(1) + "<REDACTED>"
     return Scrubber().line(arg)
+
+
+OSC_RE = re.compile(r"\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)")
+
+
+def scrub_text(text):
+    """`text` with the secrets that match the patterns (one line, no state)."""
+    for pattern, replacement in PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def hidden_texts(raw_line):
+    """What cleaning throws away from a line but --raw would keep verbatim:
+    the earlier updates of a progress line (before a \\r), and what is
+    inside an escape sequence, such as the address of a link."""
+    found = []
+    if "\r" in raw_line.rstrip("\r"):
+        updates = ANSI_RE.sub("", raw_line).rstrip("\r").split("\r")
+        found.extend(update for update in updates[:-1] if update)
+    found.extend(match.group(1) for match in OSC_RE.finditer(raw_line))
+    return found
 
 
 class Scrubber:
@@ -258,12 +295,16 @@ class Capture:
         line = cleaned if self.clean else raw_line
         if self.scrubber:
             # Always scrub the cleaned text: escape codes can split a secret
-            # so the patterns miss it.  When something was found, the line
-            # is written cleaned and scrubbed, even with --raw.
+            # so the patterns miss it.  With --raw, what cleaning would drop
+            # (earlier progress updates, the inside of escape sequences) is
+            # checked too.  When anything was found, the line is written
+            # cleaned and scrubbed, even with --raw.
             scrubbed = self.scrubber.line(cleaned)
             if scrubbed is None:
                 return
-            if scrubbed != cleaned:
+            if scrubbed != cleaned or (not self.clean and any(
+                    scrub_text(text) != text
+                    for text in hidden_texts(raw_line))):
                 line = scrubbed
         line = CUT_RE.sub(
             lambda found: " ... %s characters omitted ... " % found.group(1),
@@ -469,7 +510,7 @@ def describe_exit(code, signum, has_command, note):
     return "%d" % code
 
 
-def footer_entries(started, ended, cpu, exit_text):
+def footer_entries(started, ended, cpu, exit_text, lingered=False):
     entries = [FINISHED,
                ("started", stamp(started)),
                ("ended", stamp(ended)),
@@ -477,6 +518,9 @@ def footer_entries(started, ended, cpu, exit_text):
     if cpu:
         entries.append(("cpu", "user %.2fs, system %.2fs" % cpu))
     entries.append(("exit", exit_text))
+    if lingered:
+        entries.append(("note", "output still held open by background "
+                                "processes; stopped reading"))
     return entries
 
 
@@ -549,6 +593,32 @@ class Interrupted(Exception):
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 
+class Watch:
+    """Signals across the whole run, so that one arriving while the header is
+    made, or between the run and the footer, is not lost.  The run_*
+    functions put their own handlers in for the time the command runs, and
+    put these back after.  Until the footer is being written a signal raises
+    Interrupted; from then on it is only noted, so the footer gets written."""
+
+    def __init__(self):
+        self.raising = True
+        self.noted = 0
+        self.before = {}
+
+    def on_signal(self, number, frame):
+        self.noted = self.noted or number
+        if self.raising:
+            raise Interrupted(number)
+
+    def start(self):
+        for number in (signal.SIGINT,) + STOP_SIGNALS:
+            self.before[number] = signal.signal(number, self.on_signal)
+
+    def restore(self):
+        for number, handler in self.before.items():
+            signal.signal(number, handler)
+
+
 def status_of(status):
     """(exit code, signal number or 0) from a wait status."""
     if os.WIFSIGNALED(status):
@@ -612,15 +682,17 @@ def run_pty(cmd, emit):
     for number in STOP_SIGNALS:
         signal.signal(number, on_stop)
     ctrl_c = Escalation()
+    linger = env_float("AGENT_CAPTURE_LINGER_SECS", 1.0)
     stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     saved = termios.tcgetattr(stdin_fd) if stdin_fd is not None else None
+    status, exit_seen, lingered = None, None, False
     try:
         if saved:
             tty.setraw(stdin_fd)
         while True:
             ready, _, _ = select.select(
                 [master] + ([stdin_fd] if stdin_fd is not None else []),
-                [], [])
+                [], [], 0.1)
             if master in ready:
                 try:
                     data = os.read(master, 65536)
@@ -641,13 +713,23 @@ def run_pty(cmd, emit):
                     elif hits > 2:
                         to_group(signal.SIGKILL)
                 os.write(master, typed)
+            if status is None:
+                done, found = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    status, exit_seen = found, time.monotonic()
+            elif time.monotonic() - exit_seen > linger:
+                lingered = True  # a background process holds the terminal
+                break
     except BaseException:
         to_group(signal.SIGKILL)  # do not leave the command behind
         raise
     finally:
         if saved:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved)
-    return status_of(os.waitpid(pid, 0)[1])
+        os.close(master)
+    if status is None:
+        status = os.waitpid(pid, 0)[1]
+    return status_of(status) + (lingered,)
 
 
 def run_pipe(cmd, emit):
@@ -661,6 +743,7 @@ def run_pipe(cmd, emit):
     full pipe.  Repeats escalate, and SIGTERM, SIGHUP and SIGQUIT are passed
     on to the command."""
     proc = None
+    lingered = False
     interrupts, stops = Escalation(), Escalation()
 
     def send(number):
@@ -689,13 +772,25 @@ def run_pipe(cmd, emit):
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         except OSError as error:
             emit(("%s: %s: %s\n" % (PROG, cmd[0], error.strerror)).encode())
-            return (126 if isinstance(error, PermissionError) else 127), 0
+            return (126 if isinstance(error, PermissionError) else 127), 0, \
+                False
         try:
+            fd = proc.stdout.fileno()
+            linger = env_float("AGENT_CAPTURE_LINGER_SECS", 1.0)
+            exit_seen = None
             while True:
-                data = os.read(proc.stdout.fileno(), 65536)
-                if not data:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if ready:
+                    data = os.read(fd, 65536)
+                    if not data:
+                        break
+                    emit(data)
+                if exit_seen is None:
+                    if proc.poll() is not None:
+                        exit_seen = time.monotonic()
+                elif time.monotonic() - exit_seen > linger:
+                    lingered = True  # a background process holds the pipe
                     break
-                emit(data)
             proc.wait()
         except BaseException:
             proc.kill()  # do not leave the command behind
@@ -707,8 +802,8 @@ def run_pipe(cmd, emit):
         for number, handler in before.items():
             signal.signal(number, handler)
     if proc.returncode < 0:
-        return 128 - proc.returncode, -proc.returncode
-    return proc.returncode, 0
+        return 128 - proc.returncode, -proc.returncode, lingered
+    return proc.returncode, 0, lingered
 
 
 def run_stdin(emit):
@@ -799,6 +894,15 @@ def parse(argv):
 def main(argv=None):
     args, cmd = parse(sys.argv[1:] if argv is None else argv)
     fh, path, directory = open_capture(args, cmd)
+    watch = Watch()
+    watch.start()
+    try:
+        return capture_run(args, cmd, fh, path, directory, watch)
+    finally:
+        watch.restore()
+
+
+def capture_run(args, cmd, fh, path, directory, watch):
     if directory:
         point_latest(directory, path)
     capture = Capture(fh,
@@ -814,7 +918,7 @@ def main(argv=None):
 
     cpu_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = datetime.datetime.now().astimezone()
-    code, signum, note, failure = 0, 0, None, None
+    code, signum, note, failure, lingered = 0, 0, None, None, False
     try:
         shown = cmd
         if cmd and not args.unredacted:  # the command line can hold secrets
@@ -834,19 +938,23 @@ def main(argv=None):
         if cmd is None:
             interrupted = run_stdin(emit)
             if interrupted:
-                code = 128 + interrupted
-                note = "%d (interrupted by signal %d, %s)" % (
-                    code, interrupted, signal_name(interrupted))
+                raise Interrupted(interrupted)
         elif sys.stdout.isatty():
-            code, signum = run_pty(cmd, emit)
+            code, signum, lingered = run_pty(cmd, emit)
         else:
-            code, signum = run_pipe(cmd, emit)
-    except KeyboardInterrupt:  # one that reached us outside a run
+            code, signum, lingered = run_pipe(cmd, emit)
+    except Interrupted as stop:
+        code = 128 + stop.signum
+        note = "%d (interrupted by signal %d, %s)" % (
+            code, stop.signum, signal_name(stop.signum))
+    except KeyboardInterrupt:  # not expected: SIGINT is handled above
         code = 130
         note = "130 (interrupted by signal 2, SIGINT)"
     except Exception as error:  # the footer is written whatever happened
         code, failure = 1, error
         note = "n/a (agent-capture failed: %s)" % error
+    finally:
+        watch.raising = False  # from here a signal is only noted
 
     ended = datetime.datetime.now().astimezone()
     capture.finish()
@@ -854,7 +962,7 @@ def main(argv=None):
     cpu = (cpu_after.ru_utime - cpu_before.ru_utime,
            cpu_after.ru_stime - cpu_before.ru_stime) if cmd else None
     foot = footer_entries(started, ended, cpu, describe_exit(
-        code, signum, cmd is not None, note))
+        code, signum, cmd is not None, note), lingered)
     fh.write(("\n".join(plain_lines(foot)) + "\n").encode())
     fh.close()
     screen.entries(foot)

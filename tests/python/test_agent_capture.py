@@ -154,6 +154,12 @@ class ScrubArgTests(unittest.TestCase):
         self.assertEqual(ac.scrub_arg("api_key: 'x y'"),
                          "api_key: <REDACTED>")
 
+    def test_escape_codes_in_an_argument_do_not_hide_a_secret(self):
+        self.assertEqual(
+            ac.scrub_arg("\x1b[1mpassword\x1b[0m=hunter22"),
+            "password=<REDACTED>")
+        self.assertEqual(ac.scrub_arg("\x1b[1mplain\x1b[0m"), "plain")
+
     def test_other_arguments_get_the_usual_scrubbing(self):
         self.assertEqual(ac.scrub_arg("https://u:pw@example.com/"),
                          "https://<CREDS>@example.com/")
@@ -330,6 +336,29 @@ class CaptureTests(unittest.TestCase):
         self.assertNotIn("hunter22", text)
         self.assertEqual(lines[1], "password= <REDACTED>")
 
+    def test_raw_checks_the_updates_that_cleaning_would_drop(self):
+        text, _ = self.capture([b"password=hunter22\rcompleted\n"],
+                               clean=False)
+        self.assertEqual(text, "completed\n")
+
+    def test_raw_checks_the_inside_of_escape_sequences(self):
+        link = (b"\x1b]8;;https://user:hunter22@example.com/\x1b\\link"
+                b"\x1b]8;;\x1b\\\n")
+        text, _ = self.capture([link], clean=False)
+        self.assertEqual(text, "link\n")
+
+    def test_raw_keeps_a_link_and_progress_that_hold_no_secret(self):
+        data = (b"\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\\n"
+                b"10%\r50%\r100%\n")
+        text, _ = self.capture([data], clean=False)
+        self.assertEqual(text, data.decode())
+
+    def test_hidden_texts(self):
+        self.assertEqual(ac.hidden_texts("a\rb\rc"), ["a", "b"])
+        self.assertEqual(ac.hidden_texts("\x1b]0;title\x07text"), ["0;title"])
+        self.assertEqual(ac.hidden_texts("plain line"), [])
+        self.assertEqual(ac.hidden_texts("crlf line\r"), [])
+
     def test_raw_still_drops_private_key_blocks(self):
         begin = "-----BEGIN " + "PRIVATE KEY-----"
         end = "-----END " + "PRIVATE KEY-----"
@@ -381,6 +410,17 @@ class ScriptTestCase(unittest.TestCase):
 
     def files(self, directory=None):
         return sorted(os.listdir(directory or self.cap))
+
+    def kill_pid_from(self, pidfile):
+        """At the end of the test, kill the process whose pid is in the file
+        (a background process that a test left running on purpose)."""
+        def cleanup():
+            try:
+                with open(pidfile) as fh:
+                    os.kill(int(fh.read().strip()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
+        self.addCleanup(cleanup)
 
     def latest(self, directory=None):
         with open(os.path.join(directory or self.cap, "latest")) as fh:
@@ -513,6 +553,21 @@ class RunTests(ScriptTestCase):
             SECRET_VALUE="hunter22")
         self.assertNotIn("hunter22", self.latest())
         self.assertIn("\npassword=<REDACTED>\n", self.latest())
+
+    def test_raw_scrubs_a_secret_in_a_progress_update_that_was_overwritten(
+            self):
+        self.run_script(
+            "--raw", "--", "sh", "-c",
+            r'printf "password=%s\rcompleted\n" "$SECRET_VALUE"',
+            SECRET_VALUE="hunter22")
+        self.assertNotIn("hunter22", self.latest())
+        self.assertIn("\ncompleted\n", self.latest())
+
+    def test_an_escape_code_in_an_argument_does_not_hide_a_secret(self):
+        self.run_script("--", "echo", "\x1b[1mpassword\x1b[0m=hunter22")
+        self.assertNotIn("hunter22", self.latest())
+        self.assertEqual(fields(self.latest())["command"],
+                         "echo 'password=<REDACTED>'")
 
     def test_unredacted_still_removes_colour_codes(self):
         self.run_script("--unredacted", "--", "printf",
@@ -821,6 +876,69 @@ class PruneTests(ScriptTestCase):
         self.assertIn("20200101-000000-old.log", self.files())
 
 
+class BackgroundTests(ScriptTestCase):
+    """A background process that holds the output open."""
+
+    def test_the_pipe_mode_stops_reading_when_the_command_has_ended(self):
+        pidfile = os.path.join(self.tmp, "bg.pid")
+        self.kill_pid_from(pidfile)
+        began = time.time()
+        done = self.run_script(
+            "--", "sh", "-c", "sleep 20 & echo $! > %s; echo main-done"
+            % pidfile, AGENT_CAPTURE_LINGER_SECS="0.3")
+        self.assertLess(time.time() - began, 10)
+        self.assertEqual(done.returncode, 0)
+        text = self.latest()
+        self.assertIn("\nmain-done\n", text)
+        self.assertIn("background", fields(text)["note"])
+
+    def test_a_chatty_background_process_does_not_keep_it_either(self):
+        pidfile = os.path.join(self.tmp, "chatty.pid")
+        self.kill_pid_from(pidfile)
+        began = time.time()
+        self.run_script(
+            "--", "sh", "-c",
+            "(while :; do echo tick; sleep 0.05; done) & echo $! > %s; "
+            "echo main-done" % pidfile, AGENT_CAPTURE_LINGER_SECS="0.3")
+        self.assertLess(time.time() - began, 10)
+        self.assertIn("note", fields(self.latest()))
+
+    def test_a_command_that_ends_normally_has_no_note(self):
+        self.run_script("--", "echo", "hi")
+        self.assertNotIn("note", fields(self.latest()))
+
+    def test_a_signal_still_ends_the_capture_when_the_shell_dies(self):
+        # The case from the review: SIGTERM kills the shell, the sleeper
+        # keeps the output pipe open.
+        pidfile = os.path.join(self.tmp, "bgsig.pid")
+        self.kill_pid_from(pidfile)
+        path = os.path.join(self.work, "bgsig.log")
+        proc = subprocess.Popen(
+            [SCRIPT, "--no-copy", "-q", "bgsig.log", "--", "sh", "-c",
+             "sleep 60 & echo $! > %s; echo ready; wait" % pidfile],
+            cwd=self.work, env=self.env(AGENT_CAPTURE_LINGER_SECS="0.3"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+        self.addCleanup(lambda: proc.poll() is None
+                        and os.killpg(proc.pid, signal.SIGKILL))
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if os.path.exists(path):
+                with open(path) as fh:
+                    if "\nready\n" in fh.read():
+                        break
+            time.sleep(0.05)
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 143)
+        with open(path) as fh:
+            text = fh.read()
+        self.assertIn(FINISHED, text)
+        self.assertEqual(fields(text)["exit"],
+                         "143 (killed by signal 15, SIGTERM)")
+        self.assertIn("note", fields(text))
+
+
 class FooterAlwaysTests(ScriptTestCase):
     def call_main(self, path, failure):
         err = io.StringIO()
@@ -839,6 +957,55 @@ class FooterAlwaysTests(ScriptTestCase):
         self.assertEqual(fields(text)["exit"],
                          "n/a (agent-capture failed: boom)")
         self.assertIn("error: boom", err)
+
+    def test_a_signal_while_the_footer_is_written_does_not_stop_it(self):
+        path = os.path.join(self.work, "late.log")
+        before = signal.getsignal(signal.SIGTERM)
+        real_finish = ac.Capture.finish
+
+        def finish(capture):
+            os.kill(os.getpid(), signal.SIGTERM)  # noted, not acted on
+            return real_finish(capture)
+        with mock.patch.object(ac.Capture, "finish", finish), \
+                mock.patch.object(ac, "run_pipe",
+                                  return_value=(0, 0, False)), \
+                mock.patch.object(ac, "run_pty",
+                                  return_value=(0, 0, False)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = ac.main(["--no-copy", "-q", path, "--", "true"])
+        self.assertEqual(code, 0)
+        with open(path) as fh:
+            self.assertIn(FINISHED, fh.read())
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+    def test_a_signal_while_the_header_is_made_is_recorded(self):
+        stubs = os.path.join(self.tmp, "stubs")
+        os.makedirs(stubs)
+        mark = os.path.join(self.tmp, "git-started")
+        with open(os.path.join(stubs, "git"), "w") as fh:
+            fh.write("#!/bin/sh\necho started >> %s\nsleep 30\n" % mark)
+        os.chmod(os.path.join(stubs, "git"), 0o755)
+        path = os.path.join(self.work, "early.log")
+        proc = subprocess.Popen(
+            [SCRIPT, "--no-copy", "-q", "early.log", "--", "true"],
+            cwd=self.work,
+            env=self.env(PATH=stubs + os.pathsep + os.environ["PATH"]),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+        self.addCleanup(lambda: proc.poll() is None
+                        and os.killpg(proc.pid, signal.SIGKILL))
+        deadline = time.time() + 10
+        while time.time() < deadline and not os.path.exists(mark):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(mark), "git never started")
+        os.kill(proc.pid, signal.SIGTERM)  # while git gathers the state
+        proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 143)
+        with open(path) as fh:
+            text = fh.read()
+        self.assertIn(FINISHED, text)
+        self.assertEqual(fields(text)["exit"],
+                         "143 (interrupted by signal 15, SIGTERM)")
 
     def test_an_interrupt_outside_a_run_still_closes_the_file(self):
         path = os.path.join(self.work, "int.log")
@@ -1210,6 +1377,19 @@ class PtyTests(ScriptTestCase):
         else:
             os.kill(sleeper, signal.SIGKILL)
             self.fail("the sleeper outlived agent-capture")
+
+    def test_the_terminal_mode_stops_reading_when_the_command_has_ended(self):
+        pidfile = os.path.join(self.tmp, "ptybg.pid")
+        self.kill_pid_from(pidfile)
+        began = time.time()
+        status, _ = self.run_in_pty(
+            "--", "sh", "-c",
+            'trap "" HUP; sleep 20 & echo $! > %s; echo main-done' % pidfile,
+            AGENT_CAPTURE_LINGER_SECS="0.3")
+        self.assertLess(time.time() - began, 10)
+        self.assertEqual(status, 0)
+        self.assertIn("\nmain-done\n", self.latest())
+        self.assertIn("note", fields(self.latest()))
 
     def test_keystrokes_reach_the_command(self):
         status, _ = self.run_in_pty(
