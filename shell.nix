@@ -56,6 +56,9 @@ pkgs.mkShellNoCC {
     fzf
     tmux
 
+    # The real ssh-agent and ssh-add, for the .profile agent tests.
+    openssh
+
     # tests/python (unittest).  tm-exclusions needs PyYAML.
     (python3.withPackages (ps: [ ps.pyyaml ]))
   ];

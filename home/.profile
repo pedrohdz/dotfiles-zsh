@@ -78,8 +78,13 @@ ssh_agent_start() {
   # Thank you: https://stackoverflow.com/a/18915067
   printf "SSH agent → "
 
+  # A forwarded agent has a socket but no SSH_AGENT_PID; a local ssh-agent
+  # started below always has one.  Not decided by the socket name: OpenSSH
+  # 10.1 moved it from /tmp/ssh-*/agent.* to ~/.ssh/agent/s.*.sshd.*.
   if [ -n "$SSH_CONNECTION" ] \
-        && echo "$SSH_AUTH_SOCK" | grep -q "ssh-.*/agent\."
+        && [ -n "$SSH_AUTH_SOCK" ] \
+        && [ -z "$SSH_AGENT_PID" ] \
+        && [ -S "$SSH_AUTH_SOCK" ]
   then
     printf "forwarded\n"
     return
