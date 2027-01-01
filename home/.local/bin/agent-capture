@@ -25,8 +25,8 @@ is also copied to the clipboard.  Scrubbing is by pattern and not perfect:
 read the file before you share it, and use --raw to turn it off.
 
 Environment: AGENT_CAPTURE_DIR, AGENT_CAPTURE_HEAD_BYTES (default 150000),
-AGENT_CAPTURE_TAIL_BYTES (50000), AGENT_CAPTURE_KEEP_DAYS (7),
-AGENT_CAPTURE_BELL_SECS (5), NO_COLOR.
+AGENT_CAPTURE_TAIL_BYTES (50000), AGENT_CAPTURE_LINE_CHARS (20000),
+AGENT_CAPTURE_KEEP_DAYS (7), AGENT_CAPTURE_BELL_SECS (5), NO_COLOR.
 """
 
 import argparse
@@ -131,36 +131,46 @@ class Scrubber:
 class Capture:
     """Turns raw output bytes into lines of the file.  The first `head` bytes
     are written as they arrive (and flushed, for tail -F).  After that only
-    the last `tail` bytes are kept in memory, for the end of the file."""
+    the last `tail` bytes are kept in memory, for the end of the file.
 
-    def __init__(self, fh, raw, head, tail):
+    Memory stays bounded whatever the output: a line longer than twice
+    `line_chars` keeps its first and last `line_chars` characters, and a line
+    that does not fit in what is left of the head or the tail keeps its start
+    in the head and its end in the tail."""
+
+    def __init__(self, fh, raw, head, tail, line_chars=20000):
         self.fh = fh
         self.scrubber = None if raw else Scrubber()
         self.head = head
         self.tail_cap = tail
+        self.line_chars = line_chars
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self.pending = ""
+        self.line_start = ""   # the start of a very long unfinished line
+        self.pending = ""      # the unfinished line (its end, when long)
+        self.cut = 0           # characters dropped between the two
         self.written = 0
+        self.mid_line = False  # the head stopped in the middle of a line
         self.overflow = False
         self.tail = collections.deque()
         self.tail_bytes = 0
         self.omitted = 0
 
     def feed(self, data):
-        self.pending += self.decoder.decode(data)
-        *lines, self.pending = self.pending.split("\n")
+        *lines, last = self.decoder.decode(data).split("\n")
         for line in lines:
-            self._line(line)
+            self._absorb(line)
+            self._line(self._take())
+        self._absorb(last)
 
     def finish(self):
         """Flush a last line with no newline, then write what was kept of an
         output that was too long."""
-        self.pending += self.decoder.decode(b"", final=True)
-        if self.pending:
-            self._line(self.pending)
-            self.pending = ""
+        self._absorb(self.decoder.decode(b"", final=True))
+        if self.pending or self.line_start:
+            self._line(self._take())
         if self.omitted:
-            self._write("# ... %d bytes omitted ...\n" % self.omitted)
+            self._write("%s# ... %d bytes omitted ...\n" % (
+                "\n" if self.mid_line else "", self.omitted))
         for text, _ in self.tail:
             self._write(text)
 
@@ -168,22 +178,75 @@ class Capture:
         self.fh.write(text.encode("utf-8", errors="replace"))
         self.fh.flush()
 
+    def _absorb(self, text):
+        """Add text to the unfinished line, and keep that line bounded."""
+        self.pending += text
+        if "\r" in self.pending:
+            # A progress line: only its last update counts, so what came
+            # before (even what was cut from it) is dropped now.
+            view = ANSI_RE.sub("", self.pending)
+            body = view.rstrip("\r")
+            if "\r" in body:
+                self.pending = body.rsplit("\r", 1)[1] + view[len(body):]
+                self.line_start, self.cut = "", 0
+        limit = self.line_chars
+        if self.line_start or len(self.pending) > 2 * limit:
+            if not self.line_start:
+                self.line_start = self.pending[:limit]
+                self.pending = self.pending[limit:]
+            if len(self.pending) > limit:
+                self.cut += len(self.pending) - limit
+                self.pending = self.pending[-limit:]
+
+    def _take(self):
+        """The unfinished line, now finished; starts the next one."""
+        gap = " ... %d characters omitted ... " % self.cut if self.cut else ""
+        line = self.line_start + gap + self.pending
+        self.line_start, self.pending, self.cut = "", "", 0
+        return line
+
     def _line(self, raw_line):
         line = clean_line(raw_line)
         if self.scrubber:
             line = self.scrubber.line(line)
             if line is None:
                 return
-        text = line + "\n"
+        data = (line + "\n").encode("utf-8", errors="replace")
+        if not self.overflow:
+            room = self.head - self.written
+            if len(data) <= room:
+                self._write(data.decode())
+                self.written += len(data)
+                return
+            self.overflow = True
+            if room > 0:  # the start of this line still goes in the head
+                piece = data[:room].decode("utf-8", errors="ignore")
+                self._write(piece)
+                self.written += room
+                self.mid_line = not piece.endswith("\n")
+                data = data[room:]
+        self._keep_in_tail(data)
+
+    def _keep_in_tail(self, data):
+        text = data.decode("utf-8", errors="ignore")
         size = len(text.encode("utf-8", errors="replace"))
-        if not self.overflow and self.written + size <= self.head:
-            self._write(text)
-            self.written += size
-            return
-        self.overflow = True
+        self.omitted += len(data) - size
         self.tail.append((text, size))
         self.tail_bytes += size
         while self.tail_bytes > self.tail_cap and self.tail:
+            if len(self.tail) == 1:
+                # One line bigger than the whole tail: keep its end.
+                text, size = self.tail.pop()
+                encoded = text.encode("utf-8", errors="replace")
+                kept = encoded[len(encoded) - self.tail_cap:] \
+                    if self.tail_cap else b""
+                text = kept.decode("utf-8", errors="ignore")
+                new_size = len(text.encode("utf-8", errors="replace"))
+                self.omitted += size - new_size
+                self.tail_bytes = new_size
+                if text:
+                    self.tail.append((text, new_size))
+                break
             _, dropped = self.tail.popleft()
             self.tail_bytes -= dropped
             self.omitted += dropped
@@ -203,12 +266,10 @@ def fatal(message, code=1):
 
 
 def slug(cmd):
-    if not cmd:
-        words = ["stdin"]
-    else:
-        plain = [word for word in cmd[1:] if not word.startswith("-")]
-        words = [os.path.basename(cmd[0])] + plain[:1]
-    text = re.sub(r"[^A-Za-z0-9._-]+", "_", "-".join(words))
+    """The command's name for the file name.  Never its arguments: the name
+    is printed, copied and listed, and an argument can be a secret."""
+    text = re.sub(r"[^A-Za-z0-9._-]+", "_",
+                  os.path.basename(cmd[0]) if cmd else "stdin")
     return text.strip("._-")[:40] or "run"
 
 
@@ -234,6 +295,7 @@ def open_capture(args, cmd):
                   "overwrite)" % path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)  # the mode above only applies to a new file
         return os.fdopen(fd, "wb"), path, None
     directory, explicit = state_dir(args)
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -254,7 +316,7 @@ def open_capture(args, cmd):
 
 def point_latest(directory, path):
     link = os.path.join(directory, "latest")
-    temporary = link + ".tmp"
+    temporary = "%s.%d.tmp" % (link, os.getpid())  # runs can overlap
     try:
         os.remove(temporary)
     except FileNotFoundError:
@@ -264,14 +326,19 @@ def point_latest(directory, path):
 
 
 def prune(directory):
-    """Remove this tool's own files older than the keep time; nothing else."""
+    """Remove this tool's own files older than the keep time: a timestamped
+    name that holds the capture marker.  Nothing else."""
     cutoff = time.time() - env_int("AGENT_CAPTURE_KEEP_DAYS", 7) * 86400
     for name in os.listdir(directory):
         path = os.path.join(directory, name)
-        if NAME_RE.match(name) and os.path.isfile(path) \
-                and not os.path.islink(path) \
-                and os.path.getmtime(path) < cutoff:
-            os.remove(path)
+        try:
+            if NAME_RE.match(name) and os.path.isfile(path) \
+                    and not os.path.islink(path) \
+                    and os.path.getmtime(path) < cutoff \
+                    and is_capture(path):
+                os.remove(path)
+        except OSError:  # gone already (another run), or not ours to remove
+            continue
 
 
 #------------------------------------------------------------------------------
@@ -540,7 +607,8 @@ def main(argv=None):
         point_latest(directory, path)
     capture = Capture(fh, args.raw,
                       env_int("AGENT_CAPTURE_HEAD_BYTES", 150000),
-                      env_int("AGENT_CAPTURE_TAIL_BYTES", 50000))
+                      env_int("AGENT_CAPTURE_TAIL_BYTES", 50000),
+                      env_int("AGENT_CAPTURE_LINE_CHARS", 20000))
     screen = Screen(args.quiet)
 
     head = header_entries(cmd)

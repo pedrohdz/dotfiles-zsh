@@ -185,6 +185,55 @@ class CaptureTests(unittest.TestCase):
         self.assertNotIn("omitted", text)
         self.assertEqual(cap.omitted, 0)
 
+    def test_an_endless_line_keeps_only_its_start_and_its_end(self):
+        out = io.BytesIO()
+        cap = ac.Capture(out, False, 100000, 100000, line_chars=100)
+        for number in range(2000):
+            cap.feed(b"x" * 1000)
+            self.assertLessEqual(len(cap.pending), 200 + 1000)
+            self.assertLessEqual(len(cap.line_start), 100)
+        cap.feed(b"END\n")
+        text = out.getvalue().decode()
+        self.assertTrue(text.startswith("x" * 100))
+        self.assertIn("characters omitted", text)
+        self.assertTrue(text.endswith("xxEND\n"))
+        self.assertLess(len(text), 400)
+
+    def test_progress_updates_without_a_newline_do_not_pile_up(self):
+        out = io.BytesIO()
+        cap = ac.Capture(out, False, 100000, 100000)
+        for percent in range(50000):
+            cap.feed(("%d%%\r" % percent).encode())
+            self.assertLess(len(cap.pending), 40)
+        cap.finish()
+        self.assertEqual(out.getvalue().decode(), "49999%\n")
+
+    def test_a_progress_line_after_a_cut_starts_over(self):
+        out = io.BytesIO()
+        cap = ac.Capture(out, False, 100000, 100000, line_chars=10)
+        cap.feed(b"a" * 100 + b"\rdone\n")
+        self.assertEqual(out.getvalue().decode(), "done\n")
+
+    def test_one_line_bigger_than_the_head_keeps_its_start_and_its_end(self):
+        line = "A" * 250 + "B" * 250
+        text, cap = self.capture(
+            [(line + "\n").encode()], head=100, tail=50)
+        self.assertTrue(text.startswith("A" * 100))
+        self.assertTrue(text.endswith("B" * 49 + "\n"))
+        self.assertIn("\n# ... 351 bytes omitted ...\n", text)
+        self.assertEqual(cap.omitted + cap.written + cap.tail_bytes, 501)
+
+    def test_the_head_is_never_exceeded_and_the_tail_never_empty(self):
+        for head, tail in [(0, 50), (10, 0), (7, 7), (1000, 1000)]:
+            with self.subTest(head=head, tail=tail):
+                lines = [("x" * number + "\n").encode()
+                         for number in range(1, 60)]
+                text, cap = self.capture(lines, head=head, tail=tail)
+                self.assertLessEqual(cap.written, head)
+                self.assertLessEqual(cap.tail_bytes, tail)
+                self.assertEqual(cap.omitted + cap.written + cap.tail_bytes,
+                                 sum(len(line) for line in lines))
+
     def test_scrubbing_can_be_turned_off(self):
         text, _ = self.capture([b"password=hunter22\n"], raw=True)
         self.assertEqual(text, "password=hunter22\n")
@@ -280,7 +329,15 @@ class RunTests(ScriptTestCase):
         self.run_script("--", "echo", "hi")
         names = [name for name in self.files() if name != "latest"]
         self.assertEqual(len(names), 1)
-        self.assertRegex(names[0], r"^\d{8}-\d{6}-echo-hi\.log$")
+        self.assertRegex(names[0], r"^\d{8}-\d{6}-echo\.log$")
+
+    def test_a_secret_in_the_arguments_is_not_in_the_name_or_the_path(self):
+        done = self.run_script("--", "echo", "password=hunter22")
+        self.assertNotIn("hunter22", done.stderr.decode())
+        self.assertNotIn("password", done.stderr.decode())
+        self.assertFalse(
+            any("hunter22" in name or "password" in name
+                for name in self.files()), self.files())
 
     def test_two_runs_in_one_second_get_two_files(self):
         self.run_script("--", "true")
@@ -357,6 +414,40 @@ class RunTests(ScriptTestCase):
     def test_no_git_line_outside_a_repository(self):
         self.run_script("--", "true", cwd=self.tmp)
         self.assertNotIn("git", fields(self.latest()))
+
+
+class ConcurrencyTests(ScriptTestCase):
+    def test_runs_at_the_same_time_all_run_and_leave_no_temporary_links(self):
+        procs = [subprocess.Popen(
+            [SCRIPT, "--no-copy", "-q", "--", "sh", "-c", "echo run %d" % n],
+            cwd=self.work, env=self.env(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE) for n in range(25)]
+        outcomes = []
+        for proc in procs:
+            _, err = proc.communicate(timeout=60)
+            outcomes.append((proc.returncode, err.decode()))
+        self.assertEqual([code for code, _ in outcomes], [0] * 25, outcomes)
+        names = self.files()
+        self.assertEqual(len([n for n in names if n.endswith(".log")]), 25)
+        self.assertEqual([n for n in names if n.endswith(".tmp")], [])
+        self.assertTrue(os.path.isfile(os.path.join(self.cap, "latest")))
+
+    def test_the_temporary_link_is_named_for_the_process(self):
+        os.makedirs(self.cap)
+        path = os.path.join(self.cap, "20200101-000000-x.log")
+        open(path, "w").close()
+        seen = []
+        real = os.symlink
+        def spy(src, dst, *args, **kwargs):
+            seen.append(os.path.basename(dst))
+            return real(src, dst, *args, **kwargs)
+        original = ac.os.symlink
+        ac.os.symlink = spy
+        try:
+            ac.point_latest(self.cap, path)
+        finally:
+            ac.os.symlink = original
+        self.assertEqual(seen, ["latest.%d.tmp" % os.getpid()])
 
 
 class StdinTests(ScriptTestCase):
@@ -465,6 +556,21 @@ class FileArgumentTests(ScriptTestCase):
         with open(path) as fh:
             self.assertTrue(fh.read().startswith("# agent-capture\n"))
 
+    def test_an_overwritten_file_becomes_private(self):
+        path = os.path.join(self.work, "out.log")
+        self.run_script("out.log", "--", "true")
+        os.chmod(path, 0o644)
+        self.run_script("out.log", "--", "true")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_force_makes_an_ordinary_file_private_too(self):
+        path = os.path.join(self.work, "plain.txt")
+        with open(path, "w") as fh:
+            fh.write("data\n")
+        os.chmod(path, 0o644)
+        self.run_script("--force", "plain.txt", "--", "true")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
     def test_a_directory_is_refused(self):
         done = self.run_script(self.work, "--", "true")
         self.assertEqual(done.returncode, 1)
@@ -486,13 +592,17 @@ class PruneTests(ScriptTestCase):
         old = time.time() - days * 86400
         os.utime(path, (old, old))
 
+    def put(self, name, text, days):
+        with open(os.path.join(self.cap, name), "w") as fh:
+            fh.write(text)
+        self.age(name, days)
+
     def seed(self):
         os.makedirs(self.cap)
-        for name in ("20200101-000000-old.log", "notes.txt",
-                     "20200101-000000-old.txt"):
-            with open(os.path.join(self.cap, name), "w") as fh:
-                fh.write("x")
-            self.age(name, 30)
+        self.put("20200101-000000-old.log", "# agent-capture\nold\n", 30)
+        self.put("20200101-000000-backup.log", "somebody's log\n", 30)
+        self.put("notes.txt", "x", 30)
+        self.put("20200101-000000-old.txt", "# agent-capture\n", 30)
 
     def test_old_captures_are_removed_and_nothing_else(self):
         self.seed()
@@ -502,12 +612,14 @@ class PruneTests(ScriptTestCase):
         self.assertIn("notes.txt", names)
         self.assertIn("20200101-000000-old.txt", names)
 
+    def test_a_log_with_a_timestamp_name_that_is_not_ours_is_kept(self):
+        self.seed()
+        self.run_script("--", "true")
+        self.assertIn("20200101-000000-backup.log", self.files())
+
     def test_recent_captures_are_kept(self):
         self.seed()
-        with open(os.path.join(self.cap, "20200101-000000-new.log"),
-                  "w") as fh:
-            fh.write("x")
-        self.age("20200101-000000-new.log", 1)
+        self.put("20200101-000000-new.log", "# agent-capture\n", 1)
         self.run_script("--", "true")
         self.assertIn("20200101-000000-new.log", self.files())
 
@@ -519,6 +631,34 @@ class PruneTests(ScriptTestCase):
     def test_nothing_is_pruned_when_a_file_is_named(self):
         self.seed()
         self.run_script("out.log", "--", "true")
+        self.assertIn("20200101-000000-old.log", self.files())
+
+    def test_a_file_that_vanishes_during_pruning_is_not_an_error(self):
+        self.seed()
+        real_remove = os.remove
+
+        def vanish(path, *args, **kwargs):
+            real_remove(path, *args, **kwargs)
+            raise FileNotFoundError(path)  # another run got there first
+        original = ac.os.remove
+        ac.os.remove = vanish
+        try:
+            ac.prune(self.cap)
+        finally:
+            ac.os.remove = original
+        self.assertNotIn("20200101-000000-old.log", self.files())
+
+    def test_a_file_that_cannot_be_removed_is_not_an_error(self):
+        self.seed()
+
+        def refuse(path, *args, **kwargs):
+            raise PermissionError(path)
+        original = ac.os.remove
+        ac.os.remove = refuse
+        try:
+            ac.prune(self.cap)
+        finally:
+            ac.os.remove = original
         self.assertIn("20200101-000000-old.log", self.files())
 
 
@@ -629,7 +769,7 @@ class PtyTests(ScriptTestCase):
         _, shown = self.run_in_pty("--", "echo", "hi")
         last = shown.strip().splitlines()[-1].strip()
         self.assertTrue(last.startswith(self.cap), last)
-        self.assertTrue(last.endswith("-echo-hi.log"), last)
+        self.assertTrue(last.endswith("-echo.log"), last)
 
     def test_keystrokes_reach_the_command(self):
         status, _ = self.run_in_pty(
