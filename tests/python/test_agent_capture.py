@@ -383,6 +383,17 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(text, expected)
                 self.assertNotIn("SECRETBODY", text)
 
+    def test_a_private_key_begun_inside_an_escape_sequence_is_dropped(self):
+        begin = "-----BEGIN " + "PRIVATE KEY-----"
+        end = "-----END " + "PRIVATE KEY-----"
+        data = ("\x1b]0;%s\x07shown\rcompleted\nSECRETBODY\n%s\nafter\n"
+                % (begin, end)).encode()
+        for options in ({}, {"clean": False}):
+            with self.subTest(options=options):
+                text, _ = self.capture([data], **options)
+                self.assertNotIn("SECRETBODY", text)
+                self.assertTrue(text.endswith("after\n"))
+
     def test_a_long_run_of_every_kind_of_fragment_keeps_no_secret(self):
         data = (b"\x1b]8;;https://u:hunter22@example.com/\x1b\\x\x1b]8;;"
                 b"\x1b\\\rpass\x07word=hunter22\rtoken: hunter22\rdone\n")
