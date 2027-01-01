@@ -25,7 +25,12 @@ if [[ $cur == */* ]]; then
     done
   fi
   [[ -n $target ]] || return 1
-  compset -P '*/'
+  # Hidden directories too, for this completion only.  -P 1 strips just the
+  # worktree name; the default strips through the last slash and loses the
+  # directories typed so far.
+  local -a _comp_options=($_comp_options globdots)
+  setopt localoptions globdots
+  compset -P 1 '*/'
   _path_files -/ -W "$target"
 else
   local -a names
