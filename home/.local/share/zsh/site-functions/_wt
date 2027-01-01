@@ -1,0 +1,35 @@
+#compdef wt
+#
+# Completion for wt (config.d/800-worktree.zsh): worktree names first, then
+# the directories inside the worktree named so far (wt @feature/src/<TAB>).
+# Self-contained on purpose: it runs whenever the completion system does,
+# whether or not the wt function has been loaded.
+
+local cur=$words[CURRENT]
+local -a paths
+paths=(${(f)"$(git worktree list --porcelain 2> /dev/null \
+  | awk '
+      /^worktree / { p = substr($0, 10) }
+      /^bare$/     { p = "" }
+      /^$/         { if (p != "") print p; p = "" }
+      END          { if (p != "") print p }
+    ')"})
+
+if [[ $cur == */* ]]; then
+  local name=${cur%%/*} target p
+  if [[ $name == . ]]; then
+    target=$(git rev-parse --show-toplevel 2> /dev/null)
+  else
+    for p in $paths; do
+      [[ ${p:t} == $name || ${p:t} == @$name ]] && target=$p
+    done
+  fi
+  [[ -n $target ]] || return 1
+  compset -P '*/'
+  _path_files -/ -W "$target"
+else
+  local -a names
+  names=(${paths:t} .)
+  [[ $cur == @* ]] || names=(${names#@})
+  compadd -S/ -a names
+fi
