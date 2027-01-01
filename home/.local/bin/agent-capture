@@ -264,7 +264,10 @@ class Capture:
                 *dropped, last = body.split("\r")
                 if self.scrubber:
                     # Dropped, but not unseen: a private key block can begin
-                    # in an update that is overwritten.
+                    # in an update that is overwritten, or inside an escape
+                    # sequence (which the view above no longer has).
+                    for inside in OSC_RE.findall(self.pending):
+                        self.scrubber.line(clean_line(inside))
                     for update in dropped:
                         self.scrubber.line(clean_line(update))
                 self.pending = last + view[len(body):]
