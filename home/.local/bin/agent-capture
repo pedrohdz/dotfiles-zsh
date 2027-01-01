@@ -9,10 +9,16 @@ with `tail -F`: a header (command, directory, git state, host) ending in a
 "start" line, the output (stdout and stderr in order, colour codes removed,
 progress lines collapsed, secrets scrubbed), then a footer that starts with a
 fixed "finished" line and holds the times, CPU use and exit status.  No
-footer means the run is not over.  The terminal sees the same output live,
-with the header and footer in colour (keys cyan, values green, values
-aligned): the command runs under a pseudo-terminal when stdout is a
-terminal.
+footer means the run is not over (or it was killed with SIGKILL).  The
+terminal sees the same output live, with the header and footer in colour
+(keys cyan, values green, values aligned): the command runs under a
+pseudo-terminal when stdout is a terminal.
+
+Two independent switches: --unredacted keeps secrets in the file, and --raw
+keeps escape sequences, colours and \r progress lines in it.  With --raw
+alone a line that holds a secret is written cleaned and scrubbed, so colour
+codes cannot hide a secret from the patterns.  A header line `mode` says
+which switch was used.
 
 Where the file goes, highest first: FILE; --dir; $AGENT_CAPTURE_DIR;
 $XDG_STATE_HOME/agent-capture; ~/.local/state/agent-capture.  A directory
@@ -22,7 +28,16 @@ overwritten only if it is an earlier capture, unless --force.
 
 The exit status is the command's.  The last line on stderr is the path, which
 is also copied to the clipboard.  Scrubbing is by pattern and not perfect:
-read the file before you share it, and use --raw to turn it off.
+read the file before you share it.
+
+Signals.  Ctrl-C reaches the command and is otherwise left to it, and output
+keeps being captured until the command ends.  SIGTERM, SIGHUP and SIGQUIT
+sent to agent-capture are passed on to the command, and the footer is
+written.  A second Ctrl-C within 3 seconds asks the command to stop
+(SIGTERM) and a third kills it (SIGKILL), so a command that ignores Ctrl-C
+cannot trap you; the same goes for a repeated SIGTERM, SIGHUP or SIGQUIT.  In
+the terminal mode the signals go to the command's whole process group.
+Reading from stdin, an interrupt ends the read and is recorded.
 
 Environment: AGENT_CAPTURE_DIR, AGENT_CAPTURE_HEAD_BYTES (default 150000),
 AGENT_CAPTURE_TAIL_BYTES (50000), AGENT_CAPTURE_LINE_CHARS (20000),
@@ -161,9 +176,11 @@ class Capture:
     that does not fit in what is left of the head or the tail keeps its start
     in the head and its end in the tail."""
 
-    def __init__(self, fh, raw, head, tail, line_chars=20000):
+    def __init__(self, fh, head, tail, line_chars=20000, scrub=True,
+                 clean=True):
         self.fh = fh
-        self.scrubber = None if raw else Scrubber()
+        self.scrubber = Scrubber() if scrub else None
+        self.clean = clean
         self.head = head
         self.tail_cap = tail
         self.line_chars = line_chars
@@ -204,7 +221,7 @@ class Capture:
     def _absorb(self, text):
         """Add text to the unfinished line, and keep that line bounded."""
         self.pending += text.replace(CUT, "")
-        if "\r" in self.pending:
+        if self.clean and "\r" in self.pending:
             # A progress line: only its last update counts, so what came
             # before (even what was cut from it) is dropped now.
             view = ANSI_RE.sub("", self.pending)
@@ -237,11 +254,17 @@ class Capture:
         return line
 
     def _line(self, raw_line):
-        line = clean_line(raw_line)
+        cleaned = clean_line(raw_line) if self.clean or self.scrubber else None
+        line = cleaned if self.clean else raw_line
         if self.scrubber:
-            line = self.scrubber.line(line)
-            if line is None:
+            # Always scrub the cleaned text: escape codes can split a secret
+            # so the patterns miss it.  When something was found, the line
+            # is written cleaned and scrubbed, even with --raw.
+            scrubbed = self.scrubber.line(cleaned)
+            if scrubbed is None:
                 return
+            if scrubbed != cleaned:
+                line = scrubbed
         line = CUT_RE.sub(
             lambda found: " ... %s characters omitted ... " % found.group(1),
             line)
@@ -408,7 +431,7 @@ def plain_lines(entries):
             for entry in entries]
 
 
-def header_entries(cmd):
+def header_entries(cmd, mode=""):
     cwd = os.getcwd()
     entries = [MARKER,
                ("command", shlex.join(cmd) if cmd else "(stdin)"),
@@ -416,7 +439,10 @@ def header_entries(cmd):
     git = git_state(cwd)
     if git:
         entries.append(("git", git))
-    entries += [("host", socket.gethostname()), START]
+    entries.append(("host", socket.gethostname()))
+    if mode:
+        entries.append(("mode", mode))
+    entries.append(START)
     return entries
 
 
@@ -424,20 +450,33 @@ def stamp(moment):
     return moment.astimezone().isoformat(timespec="seconds")
 
 
-def footer_entries(started, ended, cpu, code, signum, has_status):
+def signal_name(number):
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return "signal %d" % number
+
+
+def describe_exit(code, signum, has_command, note):
+    """The text of the footer's `exit` line."""
+    if note:
+        return note
+    if not has_command:
+        return "n/a (read from stdin)"
+    if signum:
+        return "%d (killed by signal %d, %s)" % (
+            code, signum, signal_name(signum))
+    return "%d" % code
+
+
+def footer_entries(started, ended, cpu, exit_text):
     entries = [FINISHED,
                ("started", stamp(started)),
                ("ended", stamp(ended)),
                ("duration", "%.2fs" % (ended - started).total_seconds())]
     if cpu:
         entries.append(("cpu", "user %.2fs, system %.2fs" % cpu))
-    if not has_status:
-        entries.append(("exit", "n/a (read from stdin)"))
-    elif signum:
-        entries.append(("exit", "%d (killed by signal %d, %s)" % (
-            code, signum, signal.Signals(signum).name)))
-    else:
-        entries.append(("exit", "%d" % code))
+    entries.append(("exit", exit_text))
     return entries
 
 
@@ -479,6 +518,37 @@ class Screen:
 #------------------------------------------------------------------------------
 # Running
 #------------------------------------------------------------------------------
+ESCALATE_SECS = 3.0
+
+
+class Escalation:
+    """Counts repeats of one kind of interrupt within a few seconds.  The
+    first is left to the command; a second asks it to stop and a third kills
+    it, so a command that ignores the first cannot trap the user."""
+
+    def __init__(self, window=ESCALATE_SECS):
+        self.window = window
+        self.times = []
+
+    def hit(self, now=None):
+        """Record one interrupt; returns how many there have been lately."""
+        now = time.monotonic() if now is None else now
+        self.times = [t for t in self.times if now - t <= self.window]
+        self.times.append(now)
+        return len(self.times)
+
+
+class Interrupted(Exception):
+    """Reading from stdin was cut short by a signal."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
 def status_of(status):
     """(exit code, signal number or 0) from a wait status."""
     if os.WIFSIGNALED(status):
@@ -517,10 +587,31 @@ def run_pty(cmd, emit):
             os._exit(126 if isinstance(error, PermissionError) else 127)
     if own_stdin is not None:
         os.close(own_stdin)
+
+    def to_group(number):
+        # The command leads its own session, so its group is its pid.
+        try:
+            os.killpg(pid, number)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    interrupts, stops = Escalation(), Escalation()
+
+    def on_interrupt(number, frame):
+        # Only from outside: a Ctrl-C at the terminal arrives as a byte.
+        hits = interrupts.hit()
+        to_group(number if hits == 1 else
+                 signal.SIGTERM if hits == 2 else signal.SIGKILL)
+
+    def on_stop(number, frame):
+        to_group(number if stops.hit() == 1 else signal.SIGKILL)
+
     set_winsize(master)
     signal.signal(signal.SIGWINCH, lambda *_: set_winsize(master))
-    for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(name, lambda number, _: os.kill(pid, number))
+    signal.signal(signal.SIGINT, on_interrupt)
+    for number in STOP_SIGNALS:
+        signal.signal(number, on_stop)
+    ctrl_c = Escalation()
     stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     saved = termios.tcgetattr(stdin_fd) if stdin_fd is not None else None
     try:
@@ -540,10 +631,19 @@ def run_pty(cmd, emit):
                 emit(data)
             if stdin_fd in ready:
                 typed = os.read(stdin_fd, 4096)
-                if typed:
-                    os.write(master, typed)
-                else:
+                if not typed:
                     stdin_fd = None
+                    continue
+                for _ in range(typed.count(b"\x03")):  # Ctrl-C bytes
+                    hits = ctrl_c.hit()
+                    if hits == 2:
+                        to_group(signal.SIGTERM)
+                    elif hits > 2:
+                        to_group(signal.SIGKILL)
+                os.write(master, typed)
+    except BaseException:
+        to_group(signal.SIGKILL)  # do not leave the command behind
+        raise
     finally:
         if saved:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, saved)
@@ -552,13 +652,37 @@ def run_pty(cmd, emit):
 
 def run_pipe(cmd, emit):
     """Run with stdout and stderr on one pipe: the command sees no terminal,
-    so it leaves the colour out, as it would in any pipe."""
-    # Ctrl-C reaches the command too (same process group).  This process
-    # ignores it, with a handler that is not SIG_IGN so the command does not
-    # inherit an ignored signal, and keeps draining: whatever the command
-    # prints while it cleans up is captured, and it cannot block on a full
-    # pipe.
-    before = signal.signal(signal.SIGINT, lambda *_: None)
+    so it leaves the colour out, as it would in any pipe.
+
+    Ctrl-C reaches the command too (same process group), so it is not passed
+    on.  This process ignores it, with a handler that is not SIG_IGN so the
+    command does not inherit an ignored signal, and keeps draining: what the
+    command prints while it cleans up is captured, and it cannot block on a
+    full pipe.  Repeats escalate, and SIGTERM, SIGHUP and SIGQUIT are passed
+    on to the command."""
+    proc = None
+    interrupts, stops = Escalation(), Escalation()
+
+    def send(number):
+        if proc is not None:
+            try:
+                proc.send_signal(number)
+            except ProcessLookupError:
+                pass
+
+    def on_interrupt(number, frame):
+        hits = interrupts.hit()
+        if hits == 2:
+            send(signal.SIGTERM)
+        elif hits > 2:
+            send(signal.SIGKILL)
+
+    def on_stop(number, frame):
+        send(number if stops.hit() == 1 else signal.SIGKILL)
+
+    before = {signal.SIGINT: signal.signal(signal.SIGINT, on_interrupt)}
+    for number in STOP_SIGNALS:
+        before[number] = signal.signal(number, on_stop)
     try:
         try:
             proc = subprocess.Popen(
@@ -566,29 +690,46 @@ def run_pipe(cmd, emit):
         except OSError as error:
             emit(("%s: %s: %s\n" % (PROG, cmd[0], error.strerror)).encode())
             return (126 if isinstance(error, PermissionError) else 127), 0
-        while True:
-            data = os.read(proc.stdout.fileno(), 65536)
-            if not data:
-                break
-            emit(data)
-        proc.wait()
-        proc.stdout.close()
+        try:
+            while True:
+                data = os.read(proc.stdout.fileno(), 65536)
+                if not data:
+                    break
+                emit(data)
+            proc.wait()
+        except BaseException:
+            proc.kill()  # do not leave the command behind
+            proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
     finally:
-        signal.signal(signal.SIGINT, before)
+        for number, handler in before.items():
+            signal.signal(number, handler)
     if proc.returncode < 0:
         return 128 - proc.returncode, -proc.returncode
     return proc.returncode, 0
 
 
 def run_stdin(emit):
+    """Copy stdin.  Returns the number of the signal that cut it short, or 0
+    at the end of the input."""
+    def stop(number, frame):
+        raise Interrupted(number)
+
+    numbers = (signal.SIGINT,) + STOP_SIGNALS
+    before = {number: signal.signal(number, stop) for number in numbers}
     try:
         while True:
             data = os.read(sys.stdin.fileno(), 65536)
             if not data:
-                break
+                return 0
             emit(data)
-    except KeyboardInterrupt:
-        pass
+    except Interrupted as interrupt:
+        return interrupt.signum
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 #------------------------------------------------------------------------------
@@ -637,8 +778,11 @@ def parse(argv):
                         "the current directory; ignores --dir")
     parser.add_argument("--dir", help="directory for the capture (and "
                         "`latest`); nothing is pruned there")
+    parser.add_argument("--unredacted", action="store_true",
+                        help="do not scrub secrets: the file may hold them")
     parser.add_argument("--raw", action="store_true",
-                        help="do not scrub secrets")
+                        help="keep escape sequences, colours and \\r "
+                        "progress lines in the file")
     parser.add_argument("--force", action="store_true",
                         help="overwrite FILE even if it is not a capture")
     parser.add_argument("--no-copy", action="store_true",
@@ -657,24 +801,12 @@ def main(argv=None):
     fh, path, directory = open_capture(args, cmd)
     if directory:
         point_latest(directory, path)
-    capture = Capture(fh, args.raw,
+    capture = Capture(fh,
                       env_int("AGENT_CAPTURE_HEAD_BYTES", 150000),
                       env_int("AGENT_CAPTURE_TAIL_BYTES", 50000),
-                      env_int("AGENT_CAPTURE_LINE_CHARS", 20000))
+                      env_int("AGENT_CAPTURE_LINE_CHARS", 20000),
+                      scrub=not args.unredacted, clean=not args.raw)
     screen = Screen(args.quiet)
-
-    shown = cmd
-    if cmd and not args.raw:  # the command line can hold a secret too
-        shown = [scrub_arg(arg) for arg in cmd]
-    head = header_entries(shown)
-    if not args.raw:
-        scrubber = Scrubber()
-        head = [(entry[0], entry[1] if entry[0] == "command"
-                 else scrubber.line(entry[1]) or entry[1])
-                if isinstance(entry, tuple) else entry for entry in head]
-    fh.write(("\n".join(plain_lines(head)) + "\n").encode())
-    fh.flush()
-    screen.entries(head)
 
     def emit(data):
         capture.feed(data)
@@ -682,24 +814,53 @@ def main(argv=None):
 
     cpu_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = datetime.datetime.now().astimezone()
-    code, signum = 0, 0
-    if cmd is None:
-        run_stdin(emit)
-    elif sys.stdout.isatty():
-        code, signum = run_pty(cmd, emit)
-    else:
-        code, signum = run_pipe(cmd, emit)
+    code, signum, note, failure = 0, 0, None, None
+    try:
+        shown = cmd
+        if cmd and not args.unredacted:  # the command line can hold secrets
+            shown = [scrub_arg(arg) for arg in cmd]
+        head = header_entries(shown, ", ".join(
+            name for name, on in (("unredacted", args.unredacted),
+                                  ("raw", args.raw)) if on))
+        if not args.unredacted:
+            scrubber = Scrubber()
+            head = [(entry[0], entry[1] if entry[0] == "command"
+                     else scrubber.line(entry[1]) or entry[1])
+                    if isinstance(entry, tuple) else entry for entry in head]
+        fh.write(("\n".join(plain_lines(head)) + "\n").encode())
+        fh.flush()
+        screen.entries(head)
+        started = datetime.datetime.now().astimezone()
+        if cmd is None:
+            interrupted = run_stdin(emit)
+            if interrupted:
+                code = 128 + interrupted
+                note = "%d (interrupted by signal %d, %s)" % (
+                    code, interrupted, signal_name(interrupted))
+        elif sys.stdout.isatty():
+            code, signum = run_pty(cmd, emit)
+        else:
+            code, signum = run_pipe(cmd, emit)
+    except KeyboardInterrupt:  # one that reached us outside a run
+        code = 130
+        note = "130 (interrupted by signal 2, SIGINT)"
+    except Exception as error:  # the footer is written whatever happened
+        code, failure = 1, error
+        note = "n/a (agent-capture failed: %s)" % error
+
     ended = datetime.datetime.now().astimezone()
     capture.finish()
-
     cpu_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     cpu = (cpu_after.ru_utime - cpu_before.ru_utime,
            cpu_after.ru_stime - cpu_before.ru_stime) if cmd else None
-    foot = footer_entries(started, ended, cpu, code, signum, cmd is not None)
+    foot = footer_entries(started, ended, cpu, describe_exit(
+        code, signum, cmd is not None, note))
     fh.write(("\n".join(plain_lines(foot)) + "\n").encode())
     fh.close()
     screen.entries(foot)
 
+    if failure:
+        sys.stderr.write("%s: error: %s\n" % (PROG, failure))
     sys.stderr.write(path + "\n")
     if not args.quiet:
         if (ended - started).total_seconds() >= env_int(
