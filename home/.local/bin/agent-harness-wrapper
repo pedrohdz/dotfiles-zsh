@@ -607,14 +607,29 @@ cmd_init() {
   echo "It launches under vault '$_vault'." >&2
 }
 
+# The *.env files of a directory, NUL-separated, in C collation order so the
+# later-wins rule for overlapping files does not depend on the caller's
+# locale. The override stays in this function: cmd_run ends in exec, so an
+# LC_ALL=C set there would reach the harness and everything it runs.
+list_env_files() {
+  local LC_ALL=C
+  local _file
+
+  shopt -s nullglob
+  for _file in "$1"/*.env; do
+    printf '%s\0' "$_file"
+  done
+  shopt -u nullglob
+}
+
 cmd_run() {
   local _env_dir="$_HARNESS_DIR/envs"
   local _env_file
+  local _env_files=()
   local _vault
   local _file_args=()
   local _state_args=()
   local _assignment
-  local LC_ALL=C
 
   resolve_account
   [[ -d "$_ACCOUNT_DIR" ]] \
@@ -633,11 +648,10 @@ cmd_run() {
   load_naming_lib
   _vault="$(vault_name "$_ACCOUNT" "$VAULT_PURPOSE_AGENT" "$VAULT_ACCESS_READONLY")"
 
-  shopt -s nullglob
-  for _env_file in "$_env_dir"/*.env; do
+  mapfile -d '' -t _env_files < <(list_env_files "$_env_dir")
+  for _env_file in ${_env_files[@]+"${_env_files[@]}"}; do
     _file_args+=(--env-file "$_env_file")
   done
-  shopt -u nullglob
 
   # The account name, for tools that cannot derive it from the state path
   # (claude-status).
