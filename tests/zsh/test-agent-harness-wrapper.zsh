@@ -520,6 +520,135 @@ assert_mode() {
 
 
 #------------------------------------------------------------------------------
+# Running the harness (cmd_run)
+#------------------------------------------------------------------------------
+# A stub stands in for agent-vault-wrapper. It prints the LC_ALL it was started
+# with, then its arguments one per line. The harness binary is /bin/true: it is
+# only checked for, never run.
+_STUB="$_T/bin/agent-vault-wrapper-stub"
+
+() {
+  mkdir -p "$_T/bin"
+  printf '#!/bin/sh\nprintf "LC_ALL=[%%s]\\n" "${LC_ALL-unset}"\n' > "$_STUB"
+  printf 'printf "%%s\\n" "$@"\n' >> "$_STUB"
+  chmod +x "$_STUB"
+  ln -s "$_WRAPPER" "$_T/bin/claude-drounin"
+}
+
+# run_harness [ENV_ARG...]: start the harness through the wrapper, in symlink
+# mode, with the stub as agent-vault-wrapper. ENV_ARGs are env(1) arguments
+# (-u LC_ALL, or VAR=value) that set up what the caller's shell has.
+run_harness() {
+  run_capture env "$@" \
+    AGENT_HARNESS_WRAPPER_DIR="$_C" \
+    AGENT_HARNESS_WRAPPER_STATE_DIR="$_T/state" \
+    AGENT_HARNESS_WRAPPER_LIB="$_REPO_HOME/.local/lib/agent-harness-wrapper" \
+    AGENT_VAULT_WRAPPER_LIB="$_REPO_HOME/.local/lib/agent-vault-wrapper" \
+    AGENT_VAULT_WRAPPER_BIN="$_STUB" \
+    AGENT_HARNESS_BIN=/bin/true \
+    "$_T/bin/claude-drounin"
+}
+
+# assert_first_stdout_line <text>
+assert_first_stdout_line() {
+  if [[ "${run_stdout_lines[1]}" == "$1" ]]; then
+    pass 'First line of STDOUT: %s' "$1"
+  else
+    fail 'Expected first STDOUT line %s, got %s.' "$1" "${run_stdout_lines[1]}"
+  fi
+}
+
+() {
+  test_description "The harness starts with the caller's LC_ALL, not C"
+  setup_each
+
+  run_harness LC_ALL=en_US.UTF-8
+
+  assert_exit 0
+  assert_first_stdout_line "LC_ALL=[en_US.UTF-8]"
+}
+
+() {
+  test_description "An LC_ALL the caller did not set stays unset"
+  setup_each
+
+  run_harness -u LC_ALL
+
+  assert_exit 0
+  assert_first_stdout_line "LC_ALL=[unset]"
+}
+
+() {
+  test_description "The arguments to agent-vault-wrapper: vault, env files, account, command"
+  setup_each
+  : > "$_C/envs/one.env"
+
+  run_harness -u LC_ALL
+
+  assert_exit 0
+  lines "LC_ALL=[unset]" --vault drounin-agent-read-only --env-all \
+    --env-file "$_C/envs/one.env" \
+    --env AGENT_HARNESS_ACCOUNT=drounin --env CLAUDE_CONFIG_DIR="$_S" \
+    -- /bin/true
+  assert_run_stdout_equals "$REPLY"
+}
+
+() {
+  test_description "Env files are passed in C order, whatever the caller's locale"
+  setup_each
+  local _name
+  for _name in b.env B.env a.env _z.env 1.env; do
+    : > "$_C/envs/$_name"
+  done
+
+  # In C: digits, upper case, "_", then lower case. Locales such as
+  # en_US.UTF-8 interleave upper and lower case instead.
+  run_harness LC_ALL=en_US.UTF-8
+
+  assert_exit 0
+  lines "LC_ALL=[en_US.UTF-8]" --vault drounin-agent-read-only --env-all \
+    --env-file "$_C/envs/1.env" --env-file "$_C/envs/B.env" \
+    --env-file "$_C/envs/_z.env" --env-file "$_C/envs/a.env" \
+    --env-file "$_C/envs/b.env" \
+    --env AGENT_HARNESS_ACCOUNT=drounin --env CLAUDE_CONFIG_DIR="$_S" \
+    -- /bin/true
+  assert_run_stdout_equals "$REPLY"
+}
+
+() {
+  test_description "An empty envs/ directory: no --env-file arguments"
+  setup_each
+
+  run_harness LC_ALL=en_US.UTF-8
+
+  assert_exit 0
+  if [[ "$run_stdout_blob" != *--env-file* ]]; then
+    pass 'No --env-file argument.'
+  else
+    fail 'Expected no --env-file argument, got:\n%s' "$run_stdout_blob"
+  fi
+}
+
+() {
+  test_description "Only *.env files count"
+  setup_each
+  : > "$_C/envs/keep.env"
+  : > "$_C/envs/skip.txt"
+  : > "$_C/envs/.hidden.env"
+  mkdir "$_C/envs/dir.env.d"
+
+  run_harness LC_ALL=en_US.UTF-8
+
+  assert_exit 0
+  lines "LC_ALL=[en_US.UTF-8]" --vault drounin-agent-read-only --env-all \
+    --env-file "$_C/envs/keep.env" \
+    --env AGENT_HARNESS_ACCOUNT=drounin --env CLAUDE_CONFIG_DIR="$_S" \
+    -- /bin/true
+  assert_run_stdout_equals "$REPLY"
+}
+
+
+#------------------------------------------------------------------------------
 # Finalize
 #------------------------------------------------------------------------------
 finalize_tests
