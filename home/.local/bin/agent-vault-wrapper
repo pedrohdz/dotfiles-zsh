@@ -12,6 +12,8 @@ _AGENT_VAULT_BIN="${AGENT_VAULT_BIN:-agent-vault}"
 # Vault naming (<account>-<purpose>-<access>) lives in a library shared with
 # agent-harness-wrapper. Only symlink mode builds a name, so only it loads it.
 _LIB_DIR="${AGENT_VAULT_WRAPPER_LIB:-${HOME}/.local/lib/agent-vault-wrapper}"
+# Runs the wrapped command after the fixups that need the session env.
+_SESSION_EXEC="${_LIB_DIR}/session-exec"
 
 _BLANK_OR_COMMENT_RE='^[[:space:]]*(#|$)'
 _VAR_NAME_RE='^[A-Za-z_][A-Za-z0-9_]*$'
@@ -431,10 +433,14 @@ cmd_run() {
     || fatal "agent-vault binary not found: $_AGENT_VAULT_BIN"
   command -v "$_CMD" >/dev/null 2>&1 \
     || fatal "Command not found: $_CMD"
+  [[ -x "$_SESSION_EXEC" ]] \
+    || fatal "Helper not found or not executable: $_SESSION_EXEC (install the config, or set AGENT_VAULT_WRAPPER_LIB)"
   load_env
   print_status
+  # session-exec runs inside the session, where its environment is known.
   exec "$_AGENT_VAULT_BIN" run --vault "$_VAULT" -- \
     env ${_ENV_ARGS[@]+"${_ENV_ARGS[@]}"} \
+      "$_SESSION_EXEC" \
       "$_CMD" ${_CMD_ARGS[@]+"${_CMD_ARGS[@]}"}
 }
 
