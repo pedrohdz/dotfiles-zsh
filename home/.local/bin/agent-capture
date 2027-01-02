@@ -5,7 +5,7 @@
     some-command 2>&1 | agent-capture [OPTIONS] [FILE]
 
 The file is plain text, written as the output arrives so it can be followed
-with `tail -F`: a header (command, directory, git state, host) ending in a
+with `tail -F`: a header (command, directory, file, git state, host) ending in a
 "start" line, the output (stdout and stderr in order, colour codes removed,
 progress lines collapsed, secrets scrubbed), then a footer that starts with a
 fixed "finished" line and holds the times, CPU use and exit status.  No
@@ -488,11 +488,13 @@ def plain_lines(entries):
             for entry in entries]
 
 
-def header_entries(cmd, mode=""):
+def header_entries(cmd, mode="", path=None):
     cwd = os.getcwd()
     entries = [MARKER,
                ("command", shlex.join(cmd) if cmd else "(stdin)"),
                ("cwd", cwd)]
+    if path:
+        entries.append(("file", os.path.abspath(path)))
     git = git_state(cwd)
     if git:
         entries.append(("git", git))
@@ -941,7 +943,7 @@ def capture_run(args, cmd, fh, path, directory, watch):
             shown = [scrub_arg(arg) for arg in cmd]
         head = header_entries(shown, ", ".join(
             name for name, on in (("unredacted", args.unredacted),
-                                  ("raw", args.raw)) if on))
+                                  ("raw", args.raw)) if on), path)
         if not args.unredacted:
             scrubber = Scrubber()
             head = [(entry[0], entry[1] if entry[0] == "command"
