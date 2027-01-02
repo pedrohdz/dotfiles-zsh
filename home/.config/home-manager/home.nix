@@ -300,6 +300,14 @@ in {
     package = pkgs.man-db;
   };
 
+  # The zsh hook lives in the zsh dotfiles
+  # (.local/etc/zsh/config.d/800-direnv.zsh), not here.
+  programs.direnv = {
+    enable = true;
+    nix-direnv.enable = true;
+    enableZshIntegration = false;
+  };
+
   # Home Manager is pretty good at managing dotfiles. The primary way to manage
   # plain files is through 'home.file'.
   home.file = {
