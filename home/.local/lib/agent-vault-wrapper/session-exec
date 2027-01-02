@@ -1,0 +1,22 @@
+#! /usr/bin/env sh
+#
+# session-exec COMMAND [ARGS...] -- run a command after the fixups that need
+# the agent-vault session's environment.  Executed, not sourced.
+#
+# agent-vault-wrapper runs this inside agent-vault run, where the variables
+# agent-vault sets for its child (SSL_CERT_FILE and the proxy settings)
+# exist.  The wrapper itself cannot use them: it runs before agent-vault
+# does, and the values in its env files are literal.  Add anything else that
+# has to be derived from the session here.  Every fixup must leave the
+# command unchanged when there is no proxy.  It ends in exec, so there is no
+# extra process.
+
+# Nix reads only NIX_SSL_CERT_FILE, so it rejects the proxy's re-signed TLS
+# until that points at the proxy CA, which agent-vault run puts in
+# SSL_CERT_FILE (wherever the file is).
+if [ -n "${SSL_CERT_FILE:-}" ]; then
+  NIX_SSL_CERT_FILE="$SSL_CERT_FILE"
+  export NIX_SSL_CERT_FILE
+fi
+
+exec "$@"

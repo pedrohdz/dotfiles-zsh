@@ -63,12 +63,14 @@ avw() {
 }
 
 # expected_exec <vault> <cmd> [KEY=VALUE...]: what the fake agent-vault
-# prints, in REPLY.
+# prints, in REPLY. The command runs through session-exec, inside the session.
 expected_exec() {
   local _vault="$1"
   local _cmd="$2"
+  local _session_exec="$_REPO_HOME/.local/lib/agent-vault-wrapper/session-exec"
   shift 2
-  REPLY="$(printf '%s\n' run --vault "$_vault" -- env "$@" "$_cmd")"$'\n'
+  REPLY="$(printf '%s\n' run --vault "$_vault" -- env "$@" \
+    "$_session_exec" "$_cmd")"$'\n'
 }
 
 # lines [LINE...]: the lines joined with a trailing newline, in REPLY.
@@ -116,7 +118,9 @@ lines() {
   avw "$_T/bin/faketool-drounin" arg1
 
   assert_run_succeeded
-  REPLY="$(printf '%s\n' run --vault "$_VAULT" -- env C=1 T=1 faketool arg1)"$'\n'
+  REPLY="$(printf '%s\n' run --vault "$_VAULT" -- env C=1 T=1 \
+    "$_REPO_HOME/.local/lib/agent-vault-wrapper/session-exec" \
+    faketool arg1)"$'\n'
   assert_run_stdout_equals "$REPLY"
   lines "faketool-drounin: $_VAULT → faketool (envs: common faketool)"
   assert_run_stderr_equals "$REPLY"
